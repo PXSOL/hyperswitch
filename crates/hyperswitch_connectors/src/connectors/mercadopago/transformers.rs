@@ -13,10 +13,10 @@ use hyperswitch_domain_models::{
         ConnectorReportedRefund, ErrorResponse, RouterData,
     },
     router_flow_types::{
-        payments::PaymentMethodToken,
+        payments::{Authorize, PaymentMethodToken},
         refunds::{Execute, RSync},
     },
-    router_request_types::ResponseId,
+    router_request_types::{PaymentsAuthorizeData, ResponseId},
     router_response_types::{PaymentsResponseData, RedirectForm, RefundsResponseData},
     types::{
         PaymentsAuthorizeRouterData, PaymentsCaptureRouterData, RefundsRouterData,
@@ -29,7 +29,7 @@ use serde::{de::Deserialize as DeDeserialize, Deserialize, Serialize};
 
 use crate::{
     types::{RefundsResponseRouterData, ResponseRouterData},
-    utils::{self, RouterData as _},
+    utils::{self, PaymentsAuthorizeRequestData as _, RouterData as _},
 };
 
 pub(super) const MAX_APPLICATION_FEE_RATIO: f64 = 0.007;
@@ -516,6 +516,10 @@ pub struct MercadopagoPaymentsRequest {
     pub external_reference: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binary_mode: Option<bool>,
+    /// `"optional"` asks Mercado Pago to run 3D Secure when the issuer requires it; absent
+    /// keeps the legacy (no 3DS) wire request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub three_d_secure_mode: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notification_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -538,6 +542,23 @@ fn derive_credit_payment_method_id(payment_method_data: &PaymentMethodData) -> O
         enums::CardNetwork::Mastercard => Some("master".to_string()),
         enums::CardNetwork::AmericanExpress => Some("amex".to_string()),
         _ => None,
+    }
+}
+
+/// Value of `three_d_secure_mode` that asks Mercado Pago to run 3DS when needed.
+const THREE_D_SECURE_MODE_OPTIONAL: &str = "optional";
+
+/// Returns `(three_d_secure_mode, binary_mode)` for a card payment.
+///
+/// Mercado Pago only runs 3DS with `capture=true` and `binary_mode=false` (a challenge leaves
+/// the payment `pending` until the buyer finishes it, which binary mode forbids). A manual
+/// capture therefore keeps today's request even for a 3DS attempt: MP does not support 3DS
+/// with `capture=false`.
+fn three_d_secure_fields(is_three_ds: bool, capture: bool) -> (Option<&'static str>, bool) {
+    if is_three_ds && capture {
+        (Some(THREE_D_SECURE_MODE_OPTIONAL), false)
+    } else {
+        (None, true)
     }
 }
 
@@ -716,6 +737,9 @@ impl TryFrom<&MercadopagoRouterData<&PaymentsAuthorizeRouterData>> for Mercadopa
             }
         };
 
+        let (three_d_secure_mode, binary_mode) =
+            three_d_secure_fields(router_data.is_three_ds(), capture);
+
         let application_fee = match metadata.application_fee {
             Some(fee) if fee > 0.0 => {
                 let amount_f64 = transaction_amount.get_amount_as_f64();
@@ -762,7 +786,8 @@ impl TryFrom<&MercadopagoRouterData<&PaymentsAuthorizeRouterData>> for Mercadopa
             },
             capture,
             external_reference: router_data.connector_request_reference_id.clone(),
-            binary_mode: Some(true),
+            binary_mode: Some(binary_mode),
+            three_d_secure_mode,
             notification_url,
             statement_descriptor: router_data
                 .request
@@ -1186,7 +1211,74 @@ pub struct MercadopagoPaymentsResponse {
     /// cannot read.
     #[serde(default)]
     pub refunds: Option<serde_json::Value>,
+    /// Present while a 3DS challenge is pending: where and what to POST in the iframe. A bad
+    /// shape never fails the parse (it reads as absent).
+    #[serde(default, deserialize_with = "deserialize_lenient")]
+    pub three_ds_info: Option<MercadopagoThreeDsInfo>,
+    /// Undocumented: only read for `data.threeds` (CHALLENGE / AUTHENTICATED /
+    /// NOT_AUTHENTICATED), kept for diagnostics. A bad shape never fails the parse.
+    #[serde(default, deserialize_with = "deserialize_lenient")]
+    pub payment_method: Option<MercadopagoPaymentMethodInfo>,
 }
+
+/// `three_ds_info` of a payment waiting for its 3DS challenge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MercadopagoThreeDsInfo {
+    #[serde(default)]
+    pub external_resource_url: Option<String>,
+    #[serde(default)]
+    pub creq: Option<Secret<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MercadopagoPaymentMethodInfo {
+    #[serde(default)]
+    pub data: Option<MercadopagoPaymentMethodData>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MercadopagoPaymentMethodData {
+    #[serde(default)]
+    pub threeds: Option<String>,
+}
+
+/// `status_detail` of a payment that is waiting for the buyer to finish the 3DS challenge.
+const STATUS_DETAIL_PENDING_CHALLENGE: &str = "pending_challenge";
+
+/// Origins Mercado Pago's challenge page posts its completion message from (exact match).
+const MERCADOPAGO_POST_MESSAGE_ORIGINS: [&str; 2] =
+    ["https://api.mercadopago.com", "https://www.mercadopago.com"];
+
+/// Domain a 3DS challenge URL must be on (the domain itself or a subdomain of it).
+const MERCADOPAGO_CHALLENGE_DOMAIN: &str = "mercadopago.com";
+
+/// The `external_resource_url` of a challenge, parsed, when it is one the page can use: https,
+/// no userinfo, and a host on `mercadopago.com`. The page only accepts the completion message
+/// from Mercado Pago origins, so a challenge anywhere else could never finish; it is refused
+/// up front instead of leaving the buyer on a page that never moves on.
+fn mercadopago_challenge_url(external_resource_url: &str) -> Option<url::Url> {
+    let parsed = url::Url::parse(external_resource_url).ok()?;
+    let on_mercadopago = match parsed.host() {
+        Some(url::Host::Domain(host)) => {
+            let host = host.to_ascii_lowercase();
+            host == MERCADOPAGO_CHALLENGE_DOMAIN
+                || host.ends_with(&format!(".{MERCADOPAGO_CHALLENGE_DOMAIN}"))
+        }
+        _ => false,
+    };
+    (parsed.scheme() == "https"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && on_mercadopago)
+        .then_some(parsed)
+}
+
+/// Delay between the `COMPLETE` message and the status query: MP's payment status lags the
+/// end of the challenge by ~2-3 s (1 s later it is still `pending_challenge`).
+const CHALLENGE_COMPLETE_WAIT_MS: u32 = 3000;
+
+/// Delay before showing the manual "continue" link, in case no message ever arrives.
+const CHALLENGE_FALLBACK_LINK_MS: u32 = 60_000;
 
 /// One entry of `MercadopagoPaymentsResponse::refunds`. Deliberately tolerant:
 /// every field is optional (except via `id`, which is required for the entry
@@ -1280,6 +1372,21 @@ impl MercadopagoPaymentsResponse {
         )
     }
 
+    fn is_pending_challenge(&self) -> bool {
+        self.status == MercadopagoPaymentStatus::Pending
+            && self.status_detail.as_deref() == Some(STATUS_DETAIL_PENDING_CHALLENGE)
+    }
+
+    /// Attempt status of this payment: a `pending_challenge` is `AuthenticationPending` (the
+    /// buyer still owes the 3DS challenge), every other status keeps its plain mapping.
+    fn attempt_status(&self) -> enums::AttemptStatus {
+        if self.is_pending_challenge() {
+            enums::AttemptStatus::AuthenticationPending
+        } else {
+            enums::AttemptStatus::from(self.status.clone())
+        }
+    }
+
     /// Parses `refunds[]` leniently: an entry that fails to parse, or that
     /// has no usable id, is skipped and logged rather than failing the sync.
     fn reported_refunds(&self) -> Vec<MercadopagoPaymentRefundEntry> {
@@ -1364,6 +1471,9 @@ impl MercadopagoPaymentsResponse {
     }
 }
 
+/// Maps a payment to router data without ever emitting a redirect: used by every flow except
+/// Authorize (PSync, CompleteAuthorize, webhooks), where a still-pending challenge just stays
+/// `AuthenticationPending` until a later sync finalizes it.
 impl<F, T> TryFrom<ResponseRouterData<F, MercadopagoPaymentsResponse, T, PaymentsResponseData>>
     for RouterData<F, T, PaymentsResponseData>
 {
@@ -1372,55 +1482,62 @@ impl<F, T> TryFrom<ResponseRouterData<F, MercadopagoPaymentsResponse, T, Payment
     fn try_from(
         item: ResponseRouterData<F, MercadopagoPaymentsResponse, T, PaymentsResponseData>,
     ) -> Result<Self, Self::Error> {
-        let connector_transaction_id = item.response.id.to_string();
-        let status = enums::AttemptStatus::from(item.response.status.clone());
-
-        let response = if status == enums::AttemptStatus::Failure {
-            let error_code = item
-                .response
-                .status_detail
-                .clone()
-                .unwrap_or_else(|| "rejected".to_string());
-            let error_message = get_mercadopago_error_message(&error_code);
-
-            Err(ErrorResponse {
-                code: error_code.clone(),
-                message: error_message.clone(),
-                reason: Some(error_message.clone()),
-                status_code: item.http_code,
-                attempt_status: Some(status),
-                connector_transaction_id: Some(connector_transaction_id.clone()),
-                connector_metadata: None,
-                network_advice_code: None,
-                network_decline_code: Some(error_code),
-                network_error_message: Some(error_message),
-                connector_response_reference_id: None,
-            })
-        } else {
-            Ok(PaymentsResponseData::TransactionResponse {
-                resource_id: ResponseId::ConnectorTransactionId(connector_transaction_id.clone()),
-                redirection_data: Box::new(None),
-                mandate_reference: Box::new(None),
-                connector_metadata: item.response.receipt_metadata(),
-                network_txn_id: None,
-                connector_response_reference_id: item
-                    .response
-                    .external_reference
-                    .or(Some(connector_transaction_id)),
-                incremental_authorization_allowed: None,
-                charges: None,
-                network_txn_link_id: None,
-                payment_account_reference: None,
-                authentication_data: None,
-            })
-        };
-
-        Ok(Self {
-            status,
-            response,
-            ..item.data
-        })
+        payment_to_router_data(item, None)
     }
+}
+
+fn payment_to_router_data<F, T>(
+    item: ResponseRouterData<F, MercadopagoPaymentsResponse, T, PaymentsResponseData>,
+    redirection_data: Option<RedirectForm>,
+) -> Result<RouterData<F, T, PaymentsResponseData>, error_stack::Report<errors::ConnectorError>> {
+    let connector_transaction_id = item.response.id.to_string();
+    let status = item.response.attempt_status();
+
+    let response = if status == enums::AttemptStatus::Failure {
+        let error_code = item
+            .response
+            .status_detail
+            .clone()
+            .unwrap_or_else(|| "rejected".to_string());
+        let error_message = get_mercadopago_error_message(&error_code);
+
+        Err(ErrorResponse {
+            code: error_code.clone(),
+            message: error_message.clone(),
+            reason: Some(error_message.clone()),
+            status_code: item.http_code,
+            attempt_status: Some(status),
+            connector_transaction_id: Some(connector_transaction_id.clone()),
+            connector_metadata: None,
+            network_advice_code: None,
+            network_decline_code: Some(error_code),
+            network_error_message: Some(error_message),
+            connector_response_reference_id: None,
+        })
+    } else {
+        Ok(PaymentsResponseData::TransactionResponse {
+            resource_id: ResponseId::ConnectorTransactionId(connector_transaction_id.clone()),
+            redirection_data: Box::new(redirection_data),
+            mandate_reference: Box::new(None),
+            connector_metadata: item.response.receipt_metadata(),
+            network_txn_id: None,
+            connector_response_reference_id: item
+                .response
+                .external_reference
+                .or(Some(connector_transaction_id)),
+            incremental_authorization_allowed: None,
+            charges: None,
+            network_txn_link_id: None,
+            payment_account_reference: None,
+            authentication_data: None,
+        })
+    };
+
+    Ok(RouterData {
+        status,
+        response,
+        ..item.data
+    })
 }
 
 // ============================================================================
@@ -1452,20 +1569,49 @@ pub enum MercadopagoAuthorizeResponse {
     Preference(Box<MercadopagoPreferenceResponse>),
 }
 
-impl<F, T> TryFrom<ResponseRouterData<F, MercadopagoAuthorizeResponse, T, PaymentsResponseData>>
-    for RouterData<F, T, PaymentsResponseData>
+impl
+    TryFrom<
+        ResponseRouterData<
+            Authorize,
+            MercadopagoAuthorizeResponse,
+            PaymentsAuthorizeData,
+            PaymentsResponseData,
+        >,
+    > for RouterData<Authorize, PaymentsAuthorizeData, PaymentsResponseData>
 {
     type Error = error_stack::Report<errors::ConnectorError>;
 
     fn try_from(
-        item: ResponseRouterData<F, MercadopagoAuthorizeResponse, T, PaymentsResponseData>,
+        item: ResponseRouterData<
+            Authorize,
+            MercadopagoAuthorizeResponse,
+            PaymentsAuthorizeData,
+            PaymentsResponseData,
+        >,
     ) -> Result<Self, Self::Error> {
         match item.response {
-            MercadopagoAuthorizeResponse::Payment(payment) => Self::try_from(ResponseRouterData {
-                response: *payment,
-                data: item.data,
-                http_code: item.http_code,
-            }),
+            MercadopagoAuthorizeResponse::Payment(payment) => {
+                // Only Authorize can start a challenge: it is the one flow that hands the
+                // buyer's browser a page. A challenge it cannot hand over (no usable
+                // `three_ds_info`) fails here rather than waiting 24 h for Mercado Pago to
+                // expire it.
+                if payment.is_pending_challenge() {
+                    return build_challenge_authorize_response(
+                        &payment,
+                        payment.three_ds_info.as_ref(),
+                        item.data,
+                        item.http_code,
+                    );
+                }
+                payment_to_router_data(
+                    ResponseRouterData {
+                        response: *payment,
+                        data: item.data,
+                        http_code: item.http_code,
+                    },
+                    None,
+                )
+            }
             MercadopagoAuthorizeResponse::Preference(preference) => {
                 // The MP payment does not exist until the buyer pays on the hosted
                 // page: no transaction id yet. PSync finds it by external_reference
@@ -1501,6 +1647,202 @@ impl<F, T> TryFrom<ResponseRouterData<F, MercadopagoAuthorizeResponse, T, Paymen
             }
         }
     }
+}
+
+/// Authorize outcome for a payment that is waiting for its 3DS challenge: the buyer is sent to
+/// a Hyperswitch-served page that hosts Mercado Pago's challenge in an iframe. A top-level form
+/// POST to MP would authenticate the card but strand the buyer on a blank MP page, so a plain
+/// `RedirectForm::Form` cannot be used here.
+fn build_challenge_authorize_response(
+    payment: &MercadopagoPaymentsResponse,
+    three_ds_info: Option<&MercadopagoThreeDsInfo>,
+    data: RouterData<Authorize, PaymentsAuthorizeData, PaymentsResponseData>,
+    http_code: u16,
+) -> Result<
+    RouterData<Authorize, PaymentsAuthorizeData, PaymentsResponseData>,
+    error_stack::Report<errors::ConnectorError>,
+> {
+    let connector_transaction_id = payment.id.to_string();
+
+    let challenge = three_ds_info.and_then(|three_ds_info| {
+        // Only ever POST the challenge request to Mercado Pago over https, and never an
+        // empty challenge request.
+        let url = three_ds_info
+            .external_resource_url
+            .as_deref()
+            .and_then(mercadopago_challenge_url)?;
+        let creq = three_ds_info
+            .creq
+            .as_ref()
+            .filter(|creq| !creq.peek().trim().is_empty())?;
+        Some((url, creq))
+    });
+
+    let Some((external_resource_url, creq)) = challenge else {
+        let message = "Mercado Pago returned an unusable 3DS challenge (no three_ds_info, an empty creq, or an external_resource_url that is not https on mercadopago.com)".to_string();
+        return Ok(RouterData {
+            status: enums::AttemptStatus::Failure,
+            response: Err(ErrorResponse {
+                code: "invalid_3ds_challenge".to_string(),
+                message: message.clone(),
+                reason: Some(message),
+                status_code: http_code,
+                attempt_status: Some(enums::AttemptStatus::Failure),
+                connector_transaction_id: Some(connector_transaction_id),
+                connector_metadata: None,
+                network_advice_code: None,
+                network_decline_code: None,
+                network_error_message: None,
+                connector_response_reference_id: None,
+            }),
+            ..data
+        });
+    };
+
+    let complete_authorize_url = data.request.get_complete_authorize_url()?;
+    // The URL as parsed and checked, so the browser posts to exactly the host that was
+    // allowed.
+    let html_data = build_challenge_page(
+        external_resource_url.as_str(),
+        creq.peek(),
+        complete_authorize_url.peek(),
+    );
+
+    Ok(RouterData {
+        status: enums::AttemptStatus::AuthenticationPending,
+        response: Ok(PaymentsResponseData::TransactionResponse {
+            resource_id: ResponseId::ConnectorTransactionId(connector_transaction_id.clone()),
+            redirection_data: Box::new(Some(RedirectForm::Html {
+                html_data: Secret::new(html_data),
+            })),
+            mandate_reference: Box::new(None),
+            connector_metadata: None,
+            network_txn_id: None,
+            connector_response_reference_id: payment
+                .external_reference
+                .clone()
+                .or(Some(connector_transaction_id)),
+            incremental_authorization_allowed: None,
+            charges: None,
+            network_txn_link_id: None,
+            payment_account_reference: None,
+            authentication_data: None,
+        }),
+        ..data
+    })
+}
+
+/// Escapes a value for HTML text or a quoted attribute.
+fn escape_html(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+/// Encodes a value as a double-quoted JavaScript string literal that is safe inside an inline
+/// `<script>` (nothing in it can close the tag or break out of the literal).
+fn escape_js_string(value: &str) -> String {
+    let quoted = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+    quoted
+        .replace('<', "\\u003C")
+        .replace('>', "\\u003E")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// Self-contained page that runs Mercado Pago's 3DS challenge inside an iframe: a hidden form
+/// POSTs `creq` to the challenge URL with the iframe as its target. MP reports the end of the
+/// challenge with `window.parent.postMessage({status: "COMPLETE"})` from its own origin; only
+/// that origin is trusted, and only to decide WHEN this page moves on to the
+/// complete-authorize URL, where the payment outcome is read back server-side from MP. A
+/// "continue" link appears after a minute in case no message ever arrives: the complete
+/// authorize call is a read-only status query, so going early is harmless.
+fn build_challenge_page(
+    external_resource_url: &str,
+    creq: &str,
+    complete_authorize_url: &str,
+) -> String {
+    let action = escape_html(external_resource_url);
+    let creq_html = escape_html(creq);
+    let continue_href = escape_html(complete_authorize_url);
+    let complete_url_js = escape_js_string(complete_authorize_url);
+    let origins_js = escape_js_string(&MERCADOPAGO_POST_MESSAGE_ORIGINS.join(","));
+    format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Verifying your card</title>
+<style>
+  body {{ font-family: Arial, Helvetica, sans-serif; text-align: center; padding: 24px; }}
+  #mercadopagoChallengeFrame {{ width: 500px; height: 600px; border: 0; max-width: 100%; }}
+  @media (max-width: 600px) {{
+    body {{ padding: 12px; }}
+    #mercadopagoChallengeFrame {{ width: 100%; height: 440px; }}
+  }}
+</style>
+</head>
+<body>
+<p id="mercadopagoWaiting">Verifying your card, please wait&hellip;</p>
+<iframe id="mercadopagoChallengeFrame" name="mercadopagoChallengeFrame" title="3-D Secure challenge"></iframe>
+<form id="mercadopagoChallengeForm" method="post" action="{action}" target="mercadopagoChallengeFrame" style="display:none;">
+<input type="hidden" name="creq" value="{creq_html}">
+</form>
+<p id="mercadopagoContinue" style="display:none;"><a href="{continue_href}" id="mercadopagoContinueLink">Continue</a></p>
+<script type="text/javascript">
+(function () {{
+  var completeUrl = {complete_url_js};
+  var allowedOrigins = {origins_js}.split(",");
+  var navigated = false;
+
+  // The page has no buyer locale from the router, so it follows the browser: Spanish and
+  // Portuguese get their own copy, anything else keeps the English markup.
+  var copies = {{
+    es: ["Verificando tu tarjeta", "Estamos verificando tu tarjeta, espera un momento\u2026", "Continuar", "Verificaci\u00f3n 3-D Secure"],
+    pt: ["Verificando seu cart\u00e3o", "Estamos verificando seu cart\u00e3o, aguarde um momento\u2026", "Continuar", "Verifica\u00e7\u00e3o 3-D Secure"]
+  }};
+  var browserLanguage = String((navigator.languages && navigator.languages[0]) || navigator.language || "").toLowerCase().slice(0, 2);
+  var copy = copies[browserLanguage];
+  if (copy) {{
+    document.documentElement.lang = browserLanguage;
+    document.title = copy[0];
+    document.getElementById("mercadopagoWaiting").textContent = copy[1];
+    document.getElementById("mercadopagoContinueLink").textContent = copy[2];
+    document.getElementById("mercadopagoChallengeFrame").title = copy[3];
+  }}
+
+  function goToComplete() {{
+    if (navigated) {{ return; }}
+    navigated = true;
+    window.location.href = completeUrl;
+  }}
+
+  window.addEventListener("message", function (event) {{
+    if (allowedOrigins.indexOf(event.origin) === -1) {{ return; }}
+    var data = event.data;
+    if (typeof data === "string") {{
+      try {{ data = JSON.parse(data); }} catch (e) {{ return; }}
+    }}
+    if (!data || data.status !== "COMPLETE") {{ return; }}
+    window.setTimeout(goToComplete, {CHALLENGE_COMPLETE_WAIT_MS});
+  }});
+
+  window.setTimeout(function () {{
+    document.getElementById("mercadopagoContinue").style.display = "block";
+  }}, {CHALLENGE_FALLBACK_LINK_MS});
+
+  document.getElementById("mercadopagoChallengeForm").submit();
+}})();
+</script>
+</body></html>"#
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2202,7 +2544,10 @@ pub(crate) mod test_support {
         address::{Address, AddressDetails},
         payment_address::PaymentAddress,
         payment_method_data::Card,
-        router_request_types::{PaymentMethodTokenizationData, PaymentsAuthorizeData},
+        router_request_types::{
+            CompleteAuthorizeData, PaymentMethodTokenizationData, PaymentsAuthorizeData,
+        },
+        types::PaymentsCompleteAuthorizeRouterData,
     };
 
     use super::*;
@@ -2382,6 +2727,60 @@ pub(crate) mod test_support {
         router_data(request, frm_metadata, PaymentAddress::default())
     }
 
+    /// The buyer's return from the 3DS challenge page (`GET /v1/payments/{id}`).
+    pub(crate) fn complete_authorize_router_data(
+        connector_transaction_id: &str,
+    ) -> PaymentsCompleteAuthorizeRouterData {
+        let request = CompleteAuthorizeData {
+            payment_method_data: None,
+            amount: MINOR_AMOUNT,
+            email: None,
+            currency: enums::Currency::ARS,
+            confirm: true,
+            statement_descriptor_suffix: None,
+            capture_method: Some(enums::CaptureMethod::Automatic),
+            setup_future_usage: None,
+            mandate_id: None,
+            off_session: None,
+            setup_mandate_details: None,
+            redirect_response: None,
+            browser_info: None,
+            connector_transaction_id: Some(connector_transaction_id.to_string()),
+            connector_meta: None,
+            complete_authorize_url: None,
+            metadata: None,
+            customer_acceptance: None,
+            request_incremental_authorization: false,
+            authentication_data: None,
+            payment_method_type: None,
+            minor_amount: MinorUnit::new(MINOR_AMOUNT),
+            merchant_account_id: None,
+            merchant_config_currency: None,
+            threeds_method_comp_ind: None,
+            is_stored_credential: None,
+            tokenization: None,
+            router_return_url: None,
+            merchant_order_reference_id: None,
+            is_account_funded_transaction: None,
+            recipient_details: None,
+            business_country: None,
+            connector_intent_metadata: None,
+            order_id: None,
+            force_3ds_challenge: None,
+            customer_id: None,
+            billing_descriptor: None,
+            payment_channel: None,
+            enable_partial_authorization: None,
+            order_details: None,
+            enable_overcapture: None,
+            feature_metadata: None,
+            enable_account_name_verification: None,
+        };
+        let mut router_data = router_data(request, None, PaymentAddress::default());
+        router_data.auth_type = enums::AuthenticationType::ThreeDs;
+        router_data
+    }
+
     /// Server-side card tokenization (`POST /v1/card_tokens`), which sees only
     /// `frm_metadata` (the tokenization request carries no payment metadata).
     pub(crate) fn tokenization_router_data(
@@ -2410,7 +2809,10 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use common_utils::types::{AmountConvertor, MinorUnit};
-    use hyperswitch_domain_models::payment_address::PaymentAddress;
+    use hyperswitch_domain_models::{
+        payment_address::PaymentAddress, router_flow_types::payments::PSync,
+        router_request_types::PaymentsSyncData, types::PaymentsCompleteAuthorizeRouterData,
+    };
     use serde_json::json;
 
     use super::*;
@@ -3507,6 +3909,821 @@ mod tests {
         assert_eq!(
             tokenized_holder_name(None, PaymentAddress::default(), None),
             "APRO"
+        );
+    }
+
+    // ---- Card 3DS: request flags, challenge page, status mapping, CompleteAuthorize ----
+
+    const CHALLENGE_URL: &str =
+        "https://api.mercadopago.com/cardholder_authenticator/v2/prod/browser-challenges";
+    const COMPLETE_URL: &str =
+        "https://hyperswitch.example.com/payments/pay_1/merchant_1/authorize/complete?x=1&y=\"2\"";
+
+    /// A payment waiting for its 3DS challenge, as `POST /v1/payments` answers it.
+    const CHALLENGE_PAYMENT_JSON: &str = r#"{
+        "id": 123456789,
+        "status": "pending",
+        "status_detail": "pending_challenge",
+        "external_reference": "pxs_mp_1",
+        "three_ds_info": {
+            "external_resource_url": "https://api.mercadopago.com/cardholder_authenticator/v2/prod/browser-challenges",
+            "creq": "eyJ0aHJlZURTU2VydmVyVHJhbnNJRCI6IjEyMyJ9"
+        },
+        "payment_method": {"id": "visa", "type": "credit_card", "data": {"threeds": "CHALLENGE"}}
+    }"#;
+
+    /// A card charge with the given authentication type, capture method and complete-authorize
+    /// URL (everything else as `test_support::authorize_router_data` builds it).
+    fn three_ds_router_data(
+        metadata: serde_json::Value,
+        auth_type: enums::AuthenticationType,
+        capture_method: Option<enums::CaptureMethod>,
+        complete_authorize_url: Option<&str>,
+    ) -> PaymentsAuthorizeRouterData {
+        let mut router_data = test_support::authorize_router_data(Some(metadata), None);
+        router_data.auth_type = auth_type;
+        router_data.request.capture_method = capture_method;
+        router_data.request.complete_authorize_url =
+            complete_authorize_url.map(|url| Secret::new(url.to_string()));
+        router_data
+    }
+
+    /// The Authorize body through `MercadopagoAuthorizeRequest`, as `get_request_body` builds it.
+    fn authorize_body_of(router_data: &PaymentsAuthorizeRouterData) -> serde_json::Value {
+        let amount = FloatMajorUnitForConnector
+            .convert(
+                router_data.request.minor_amount,
+                router_data.request.currency,
+            )
+            .unwrap();
+        let request = MercadopagoAuthorizeRequest::try_from(&MercadopagoRouterData::from((
+            amount,
+            router_data,
+        )))
+        .unwrap();
+        serde_json::to_value(&request).unwrap()
+    }
+
+    fn serialized_payment_request(
+        auth_type: enums::AuthenticationType,
+        capture_method: Option<enums::CaptureMethod>,
+    ) -> serde_json::Value {
+        authorize_body_of(&three_ds_router_data(
+            json!({ "payment_method_id": "visa" }),
+            auth_type,
+            capture_method,
+            None,
+        ))
+    }
+
+    fn authorize_with(
+        json: &str,
+        complete_authorize_url: Option<&str>,
+    ) -> Result<PaymentsAuthorizeRouterData, error_stack::Report<errors::ConnectorError>> {
+        let payment: MercadopagoPaymentsResponse = serde_json::from_str(json).unwrap();
+        RouterData::try_from(ResponseRouterData {
+            response: MercadopagoAuthorizeResponse::Payment(Box::new(payment)),
+            data: three_ds_router_data(
+                json!({ "payment_method_id": "visa" }),
+                enums::AuthenticationType::ThreeDs,
+                Some(enums::CaptureMethod::Automatic),
+                complete_authorize_url,
+            ),
+            http_code: 201,
+        })
+    }
+
+    #[test]
+    fn three_ds_automatic_capture_requests_optional_3ds_without_binary_mode() {
+        // No capture method is an automatic capture too.
+        for capture_method in [None, Some(enums::CaptureMethod::Automatic)] {
+            let body =
+                serialized_payment_request(enums::AuthenticationType::ThreeDs, capture_method);
+            assert_eq!(body["three_d_secure_mode"], "optional");
+            assert_eq!(body["binary_mode"], false);
+            assert_eq!(body["capture"], true);
+        }
+    }
+
+    #[test]
+    fn no_three_ds_request_is_unchanged() {
+        for capture_method in [
+            None,
+            Some(enums::CaptureMethod::Automatic),
+            Some(enums::CaptureMethod::Manual),
+        ] {
+            let body =
+                serialized_payment_request(enums::AuthenticationType::NoThreeDs, capture_method);
+            assert!(body.get("three_d_secure_mode").is_none());
+            assert_eq!(body["binary_mode"], true);
+        }
+    }
+
+    #[test]
+    fn three_ds_with_manual_capture_keeps_the_legacy_request() {
+        // MP does not support 3DS with capture=false: the body is the no-3DS one, byte for byte.
+        let body = serialized_payment_request(
+            enums::AuthenticationType::ThreeDs,
+            Some(enums::CaptureMethod::Manual),
+        );
+        assert!(body.get("three_d_secure_mode").is_none());
+        assert_eq!(body["binary_mode"], true);
+        assert_eq!(body["capture"], false);
+        assert_eq!(
+            body,
+            serialized_payment_request(
+                enums::AuthenticationType::NoThreeDs,
+                Some(enums::CaptureMethod::Manual),
+            )
+        );
+    }
+
+    #[test]
+    fn three_ds_card_charge_only_changes_the_3ds_keys() {
+        // A full lodging charge: with 3DS the body differs from the no-3DS one only in
+        // `three_d_secure_mode` (added) and `binary_mode` (false).
+        let metadata = stay_metadata(json!({
+            "title": "Reserva #123 - Hotel X",
+            "category_id": "services",
+            "event_date": "2026-12-20"
+        }));
+        let body_for = |auth_type| {
+            authorize_body_of(&three_ds_router_data(
+                metadata.clone(),
+                auth_type,
+                Some(enums::CaptureMethod::Automatic),
+                Some(COMPLETE_URL),
+            ))
+        };
+        let plain = body_for(enums::AuthenticationType::NoThreeDs);
+        let mut three_ds = body_for(enums::AuthenticationType::ThreeDs);
+
+        assert!(plain.get("three_d_secure_mode").is_none());
+        assert_eq!(plain["binary_mode"], true);
+        let fields = three_ds.as_object_mut().unwrap();
+        assert_eq!(
+            fields.remove("three_d_secure_mode"),
+            Some(json!("optional"))
+        );
+        assert_eq!(
+            fields.insert("binary_mode".to_string(), json!(true)),
+            Some(json!(false))
+        );
+        assert_eq!(three_ds, plain);
+    }
+
+    #[test]
+    fn checkout_pro_preference_is_unchanged_by_three_ds() {
+        // Mercado Pago runs 3DS on its own hosted page: the preference never asks for it.
+        let preference_for = |auth_type| {
+            let mut router_data = three_ds_router_data(
+                json!({ "payment_method_id": "visa" }),
+                auth_type,
+                Some(enums::CaptureMethod::Automatic),
+                Some(COMPLETE_URL),
+            );
+            router_data.request.payment_method_data =
+                PaymentMethodData::Wallet(WalletData::MercadoPagoCheckoutPro {});
+            router_data.payment_method = enums::PaymentMethod::Wallet;
+            authorize_body_of(&router_data)
+        };
+        let three_ds = preference_for(enums::AuthenticationType::ThreeDs);
+        assert!(
+            three_ds.get("items").is_some(),
+            "a preference body: {three_ds}"
+        );
+        assert!(three_ds.get("three_d_secure_mode").is_none());
+        assert_eq!(
+            three_ds,
+            preference_for(enums::AuthenticationType::NoThreeDs)
+        );
+    }
+
+    #[test]
+    fn pending_challenge_authorize_renders_the_iframe_page() {
+        let result = authorize_with(CHALLENGE_PAYMENT_JSON, Some(COMPLETE_URL)).unwrap();
+        assert_eq!(result.status, enums::AttemptStatus::AuthenticationPending);
+        match result.response.unwrap() {
+            PaymentsResponseData::TransactionResponse {
+                resource_id,
+                redirection_data,
+                ..
+            } => {
+                assert!(matches!(
+                    resource_id,
+                    ResponseId::ConnectorTransactionId(ref id) if id == "123456789"
+                ));
+                let Some(RedirectForm::Html { html_data }) = *redirection_data else {
+                    panic!("expected an Html redirect form");
+                };
+                let html_data = html_data.peek();
+                assert!(html_data.contains(&format!(
+                    r#"action="{CHALLENGE_URL}" target="mercadopagoChallengeFrame""#
+                )));
+                assert!(html_data
+                    .contains(r#"name="creq" value="eyJ0aHJlZURTU2VydmVyVHJhbnNJRCI6IjEyMyJ9""#));
+                assert!(html_data.contains(r#"href="https://hyperswitch.example.com/payments/pay_1/merchant_1/authorize/complete?x=1&amp;y=&quot;2&quot;""#));
+                // The JS copy of the URL is a string literal, not raw HTML.
+                assert!(html_data.contains(
+                    r#"var completeUrl = "https://hyperswitch.example.com/payments/pay_1/merchant_1/authorize/complete?x=1\u0026y=\"2\"";"#
+                ));
+                assert!(html_data.contains(r#"var allowedOrigins = "https://api.mercadopago.com,https://www.mercadopago.com".split(",");"#));
+                assert!(html_data.contains("allowedOrigins.indexOf(event.origin) === -1"));
+                assert!(html_data.contains(r#"data.status !== "COMPLETE""#));
+                assert!(html_data.contains("window.setTimeout(goToComplete, 3000);"));
+                assert!(html_data.contains("}, 60000);"));
+                assert!(!html_data.contains("src=\"http"));
+            }
+            other => panic!("expected a TransactionResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn challenge_page_escapes_hostile_values() {
+        let page = build_challenge_page(
+            "https://acs.example.com/x\"><script>alert(1)</script>",
+            "a\"><img src=x onerror=alert(1)>",
+            "https://h.example.com/c?a=</script><script>alert(2)</script>",
+        );
+        assert!(!page.contains("<script>alert"));
+        assert!(!page.contains("<img src=x"));
+        assert!(!page.contains("</script><script>"));
+    }
+
+    #[test]
+    fn pending_challenge_with_a_non_https_url_fails_the_attempt() {
+        for bad_url in [
+            "http://api.mercadopago.com/browser-challenges",
+            "javascript:alert(1)",
+            "not a url",
+        ] {
+            let json = CHALLENGE_PAYMENT_JSON.replace(CHALLENGE_URL, bad_url);
+            let result = authorize_with(&json, Some(COMPLETE_URL)).unwrap();
+            assert_eq!(result.status, enums::AttemptStatus::Failure, "{bad_url}");
+            let error = result.response.unwrap_err();
+            assert_eq!(error.code, "invalid_3ds_challenge");
+            assert_eq!(error.connector_transaction_id.as_deref(), Some("123456789"));
+        }
+    }
+
+    #[test]
+    fn pending_challenge_without_a_complete_authorize_url_is_an_error() {
+        let error = authorize_with(CHALLENGE_PAYMENT_JSON, None).unwrap_err();
+        assert!(matches!(
+            error.current_context(),
+            errors::ConnectorError::MissingRequiredField { field_name }
+                if field_name == "complete_authorize_url"
+        ));
+    }
+
+    #[test]
+    fn frictionless_approved_authorize_has_no_redirect() {
+        let result = authorize_with(
+            r#"{"id":1,"status":"approved","status_detail":"accredited",
+                "authorization_code":"180644"}"#,
+            Some(COMPLETE_URL),
+        )
+        .unwrap();
+        assert_eq!(result.status, enums::AttemptStatus::Charged);
+        match result.response.unwrap() {
+            PaymentsResponseData::TransactionResponse {
+                redirection_data,
+                connector_metadata,
+                ..
+            } => {
+                assert!(redirection_data.is_none());
+                // The receipt is kept, as without 3DS.
+                assert_eq!(
+                    connector_metadata,
+                    payment_receipt(
+                        r#"{"id":1,"status":"approved","authorization_code":"180644"}"#
+                    )
+                );
+            }
+            other => panic!("expected a TransactionResponse, got {other:?}"),
+        }
+    }
+
+    /// The connector metadata a plain payment of this JSON maps to (its receipt).
+    fn payment_receipt(json: &str) -> Option<serde_json::Value> {
+        let payment: MercadopagoPaymentsResponse = serde_json::from_str(json).unwrap();
+        payment.receipt_metadata()
+    }
+
+    #[test]
+    fn rejected_3ds_challenge_is_a_failure_with_the_status_detail_as_code() {
+        let json = r#"{"id":1,"status":"rejected","status_detail":"cc_rejected_3ds_challenge",
+            "payment_method":{"data":{"threeds":"NOT_AUTHENTICATED"}}}"#;
+        let result = authorize_with(json, Some(COMPLETE_URL)).unwrap();
+        assert_eq!(result.status, enums::AttemptStatus::Failure);
+        let error = result.response.unwrap_err();
+        assert_eq!(error.code, "cc_rejected_3ds_challenge");
+        assert_eq!(
+            error.message,
+            "Payment rejected for not passing 3DS challenge"
+        );
+    }
+
+    fn psync_router_data() -> RouterData<PSync, PaymentsSyncData, PaymentsResponseData> {
+        let request = PaymentsSyncData {
+            connector_transaction_id: ResponseId::ConnectorTransactionId("123456789".to_string()),
+            currency: enums::Currency::ARS,
+            amount: MinorUnit::new(test_support::MINOR_AMOUNT),
+            ..Default::default()
+        };
+        let mut router_data = test_support::router_data(request, None, PaymentAddress::default());
+        router_data.auth_type = enums::AuthenticationType::ThreeDs;
+        router_data
+    }
+
+    #[test]
+    fn psync_pending_challenge_is_authentication_pending_without_a_redirect() {
+        let payment: MercadopagoPaymentsResponse =
+            serde_json::from_str(CHALLENGE_PAYMENT_JSON).unwrap();
+        let result: RouterData<PSync, PaymentsSyncData, PaymentsResponseData> =
+            RouterData::try_from(ResponseRouterData {
+                response: MercadopagoPSyncResponse::Payment(Box::new(payment)),
+                data: psync_router_data(),
+                http_code: 200,
+            })
+            .unwrap();
+        assert_eq!(result.status, enums::AttemptStatus::AuthenticationPending);
+        match result.response.unwrap() {
+            PaymentsResponseData::TransactionResponse {
+                redirection_data, ..
+            } => assert!(redirection_data.is_none()),
+            other => panic!("expected a TransactionResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plain_pending_payments_stay_pending() {
+        for status_detail in ["pending_waiting_payment", "pending_contingency"] {
+            let payment: MercadopagoPaymentsResponse = serde_json::from_str(&format!(
+                r#"{{"id":1,"status":"pending","status_detail":"{status_detail}"}}"#
+            ))
+            .unwrap();
+            assert_eq!(payment.attempt_status(), enums::AttemptStatus::Pending);
+        }
+        // `in_process` (manual review, possible once binary mode is off) stays pending too.
+        let payment: MercadopagoPaymentsResponse = serde_json::from_str(
+            r#"{"id":1,"status":"in_process","status_detail":"pending_review_manual"}"#,
+        )
+        .unwrap();
+        assert_eq!(payment.attempt_status(), enums::AttemptStatus::Pending);
+    }
+
+    fn complete_authorize_with(json: &str) -> PaymentsCompleteAuthorizeRouterData {
+        let payment: MercadopagoPaymentsResponse = serde_json::from_str(json).unwrap();
+        RouterData::try_from(ResponseRouterData {
+            response: payment,
+            data: test_support::complete_authorize_router_data("123456789"),
+            http_code: 200,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn complete_authorize_maps_the_payment_status() {
+        let approved = complete_authorize_with(
+            r#"{"id":1,"status":"approved","status_detail":"accredited",
+                "payment_method":{"data":{"threeds":"AUTHENTICATED"}}}"#,
+        );
+        assert_eq!(approved.status, enums::AttemptStatus::Charged);
+
+        let rejected = complete_authorize_with(
+            r#"{"id":1,"status":"rejected","status_detail":"cc_rejected_3ds_challenge"}"#,
+        );
+        assert_eq!(rejected.status, enums::AttemptStatus::Failure);
+        assert_eq!(
+            rejected.response.unwrap_err().code,
+            "cc_rejected_3ds_challenge"
+        );
+    }
+
+    #[test]
+    fn complete_authorize_still_pending_challenge_stays_authentication_pending() {
+        let still_pending = complete_authorize_with(CHALLENGE_PAYMENT_JSON);
+        assert_eq!(
+            still_pending.status,
+            enums::AttemptStatus::AuthenticationPending
+        );
+        match still_pending.response.unwrap() {
+            PaymentsResponseData::TransactionResponse {
+                redirection_data, ..
+            } => assert!(redirection_data.is_none()),
+            other => panic!("expected a TransactionResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn three_ds_fields_are_optional_when_parsing_a_payment() {
+        let payment: MercadopagoPaymentsResponse = serde_json::from_str(
+            r#"{"id":1,"status":"approved","three_ds_info":null,"payment_method":{"id":"visa"}}"#,
+        )
+        .unwrap();
+        assert!(payment.three_ds_info.is_none());
+        assert!(payment.payment_method.unwrap().data.is_none());
+
+        let payment: MercadopagoPaymentsResponse =
+            serde_json::from_str(CHALLENGE_PAYMENT_JSON).unwrap();
+        assert_eq!(
+            payment
+                .payment_method
+                .and_then(|method| method.data)
+                .and_then(|data| data.threeds)
+                .as_deref(),
+            Some("CHALLENGE")
+        );
+    }
+
+    #[test]
+    fn unexpected_3ds_shapes_never_fail_the_payment_parse() {
+        let payment: MercadopagoPaymentsResponse = serde_json::from_str(
+            r#"{"id":1,"status":"approved","three_ds_info":"x","payment_method":"visa"}"#,
+        )
+        .expect("a bad 3DS shape must not fail the sync");
+        assert!(payment.three_ds_info.is_none());
+        assert!(payment.payment_method.is_none());
+        assert_eq!(payment.attempt_status(), enums::AttemptStatus::Charged);
+    }
+
+    // ---- Card 3DS: hostile values in the challenge page and the challenge URL guard -------
+
+    fn decode_html(value: &str) -> String {
+        value
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&")
+    }
+
+    /// Raw text of the attribute that starts right after `prefix` (up to the next `"`).
+    fn attribute_after<'a>(page: &'a str, prefix: &str) -> &'a str {
+        let start = page
+            .find(prefix)
+            .unwrap_or_else(|| panic!("{prefix} in page"))
+            + prefix.len();
+        let end = page[start..].find('"').expect("closing quote") + start;
+        &page[start..end]
+    }
+
+    fn count(haystack: &str, needle: &str) -> usize {
+        haystack.matches(needle).count()
+    }
+
+    /// Asserts the page has exactly the expected structure and that every embedded value
+    /// round-trips to the original (no breakout of attribute, text or script context).
+    fn assert_structure_holds(page: &str, url: &str, creq: &str, complete: &str) {
+        let lower = page.to_lowercase();
+        assert_eq!(count(&lower, "<script"), 1, "one script tag: {page}");
+        assert_eq!(count(&lower, "</script"), 1, "one script close: {page}");
+        assert_eq!(count(&lower, "<form"), 1, "one form: {page}");
+        assert_eq!(count(&lower, "<input"), 1, "one input: {page}");
+        assert_eq!(count(&lower, "<iframe"), 1, "one iframe: {page}");
+        assert_eq!(count(&lower, "<a "), 1, "one link: {page}");
+        assert_eq!(count(&lower, "<img"), 0, "no img: {page}");
+        assert_eq!(count(&lower, "<!--"), 0, "no comment open: {page}");
+
+        let action = attribute_after(page, r#"method="post" action=""#);
+        assert!(
+            !action.contains(['<', '>', '\'']),
+            "raw char in action: {action}"
+        );
+        assert_eq!(decode_html(action), url);
+        let value = attribute_after(page, r#"name="creq" value=""#);
+        assert!(
+            !value.contains(['<', '>', '\'']),
+            "raw char in creq: {value}"
+        );
+        assert_eq!(decode_html(value), creq);
+        let href = attribute_after(page, r#"<a href=""#);
+        assert!(!href.contains(['<', '>', '\'']), "raw char in href: {href}");
+        assert_eq!(decode_html(href), complete);
+
+        let script_start = lower.find("<script").unwrap();
+        let script_end = lower.find("</script").unwrap();
+        let script = &page[script_start..script_end];
+        assert!(
+            !script[1..].contains('<'),
+            "raw < inside the script: {script}"
+        );
+        assert!(!script.contains('\u{2028}') && !script.contains('\u{2029}'));
+        let literal_start = script.find("var completeUrl = ").unwrap() + "var completeUrl = ".len();
+        let literal_end = script[literal_start..].find(";\n").unwrap() + literal_start;
+        let literal = &script[literal_start..literal_end];
+        assert!(
+            literal.starts_with('"') && literal.ends_with('"'),
+            "{literal}"
+        );
+        // A backtick inside a double-quoted literal is plain text (no template literal).
+        assert!(
+            !literal.contains(['\n', '\r', '&']),
+            "raw char in literal: {literal}"
+        );
+        let decoded: String = serde_json::from_str(literal).expect("a JSON string literal");
+        assert_eq!(decoded, complete, "completeUrl literal round-trips");
+        // The only navigation the script makes: its own browsing context, never `window.top`.
+        assert_eq!(count(script, "location"), 1, "one navigation: {script}");
+        assert!(script.contains("window.location.href = completeUrl;"));
+        assert!(!script.contains("window.top"), "{script}");
+    }
+
+    const HOSTILE_CREQS: [&str; 9] = [
+        "eyJ0aHJlZURTU2VydmVyVHJhbnNJRCI6IjEyMyJ9",
+        "\"><script>window.__pwned=1</script>",
+        "'><img src=x onerror=window.__pwned=2>",
+        "</script><script>window.__pwned=3</script>",
+        "`${window.__pwned=4}` & &amp; &quot; &#39; &lt;",
+        "a\nb\r\nc\u{2028}d\u{2029}e\u{0}f",
+        "<!--<script>",
+        "]]><![CDATA[",
+        " \t ",
+    ];
+
+    const HOSTILE_COMPLETE_URLS: [&str; 9] = [
+        COMPLETE_URL,
+        "https://router.example.com/payments/pay_1/merchant_1/redirect/complete/mercadopago",
+        "https://router.example.com/c?a=</script><script>window.__pwned=5</script>",
+        "https://router.example.com/\";window.__pwned=6;//",
+        "https://router.example.com/'+(window.__pwned=7)+'",
+        "https://router.example.com/`${window.__pwned=8}`",
+        "https://router.example.com/a\nwindow.__pwned=9\u{2028}x\u{2029}",
+        "https://router.example.com/<!--<script>",
+        "https://router.example.com/\\\";window.__pwned=10;//",
+    ];
+
+    /// Challenge URLs on Mercado Pago (the only ones that render) carrying hostile characters.
+    const HOSTILE_HTTPS_URLS: [&str; 4] = [
+        "https://api.mercadopago.com/cardholder_authenticator/v2/prod/browser-challenges",
+        "https://api.mercadopago.com/x\"><script>window.__pwned=11</script>",
+        "https://api.mercadopago.com/x' onload='window.__pwned=12",
+        "https://www.mercadopago.com/x?a=1&b=<b>`",
+    ];
+
+    #[test]
+    fn hostile_values_never_break_out_of_the_challenge_page() {
+        for url in HOSTILE_HTTPS_URLS {
+            for creq in HOSTILE_CREQS {
+                for complete in HOSTILE_COMPLETE_URLS {
+                    let page = build_challenge_page(url, creq, complete);
+                    assert_structure_holds(&page, url, creq, complete);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn challenge_page_copy_follows_the_browser_language() {
+        let page = build_challenge_page(
+            "https://api.mercadopago.com/cardholder_authenticator/v2/prod/browser-challenges",
+            "creq-value",
+            "https://router.example.com/payments/pay_1/complete",
+        );
+        // English is the markup default; Spanish and Portuguese are swapped in from the
+        // browser language, written as JavaScript escapes so the page encoding never matters.
+        assert!(page.contains(r#"<html lang="en">"#), "{page}");
+        assert!(page.contains(
+            r#"<p id="mercadopagoWaiting">Verifying your card, please wait&hellip;</p>"#
+        ));
+        assert!(page.contains(r#"id="mercadopagoContinueLink">Continue</a>"#));
+        assert!(page.contains(
+            r#"es: ["Verificando tu tarjeta", "Estamos verificando tu tarjeta, espera un momento\u2026", "Continuar", "Verificaci\u00f3n 3-D Secure"]"#
+        ));
+        assert!(page.contains(
+            r#"pt: ["Verificando seu cart\u00e3o", "Estamos verificando seu cart\u00e3o, aguarde um momento\u2026", "Continuar", "Verifica\u00e7\u00e3o 3-D Secure"]"#
+        ));
+        assert!(page.contains("navigator.languages"));
+        assert!(page.is_ascii(), "copy is escaped, the page stays ASCII");
+    }
+
+    /// The connector's real Authorize handling (`handle_response`) of a pending challenge with
+    /// the given `three_ds_info`.
+    fn handle_challenge(
+        three_ds_info: serde_json::Value,
+    ) -> Result<PaymentsAuthorizeRouterData, error_stack::Report<errors::ConnectorError>> {
+        let mut router_data = test_support::authorize_router_data(
+            Some(json!({ "payment_method_id": "master" })),
+            None,
+        );
+        router_data.auth_type = enums::AuthenticationType::ThreeDs;
+        router_data.request.complete_authorize_url = Some(Secret::new(COMPLETE_URL.to_string()));
+        let body = json!({
+            "id": 123456789_i64,
+            "status": "pending",
+            "status_detail": "pending_challenge",
+            "external_reference": "pxs_mp_1",
+            "three_ds_info": three_ds_info,
+            "payment_method": {"id": "master", "type": "credit_card", "data": {"threeds": "CHALLENGE"}}
+        });
+        hyperswitch_interfaces::api::ConnectorIntegration::<
+            Authorize,
+            PaymentsAuthorizeData,
+            PaymentsResponseData,
+        >::handle_response(
+            crate::connectors::Mercadopago::new(),
+            &router_data,
+            None,
+            hyperswitch_interfaces::types::Response {
+                headers: None,
+                response: body.to_string().into_bytes().into(),
+                status_code: 201,
+            },
+        )
+    }
+
+    /// Outcome of the Authorize handling: the page's form action when it renders, otherwise
+    /// the attempt status and error code.
+    fn challenge_outcome(three_ds_info: serde_json::Value) -> String {
+        match handle_challenge(three_ds_info) {
+            Err(report) => format!("Err({:?})", report.current_context()),
+            Ok(router_data) => match router_data.response {
+                Err(error) => format!("{:?} code={}", router_data.status, error.code),
+                Ok(PaymentsResponseData::TransactionResponse {
+                    redirection_data, ..
+                }) => match *redirection_data {
+                    Some(RedirectForm::Html { html_data }) => format!(
+                        "{:?} RENDERED action={}",
+                        router_data.status,
+                        decode_html(attribute_after(
+                            html_data.peek(),
+                            r#"method="post" action=""#
+                        ))
+                    ),
+                    other => format!("{:?} redirect={other:?}", router_data.status),
+                },
+                Ok(other) => format!("{:?} {other:?}", router_data.status),
+            },
+        }
+    }
+
+    const UNUSABLE_CHALLENGE: &str = "Failure code=invalid_3ds_challenge";
+
+    #[test]
+    fn only_https_mercado_pago_challenge_urls_render() {
+        let creq = "eyJjcmVxIjoxfQ";
+        let must_fail = [
+            "http://api.mercadopago.com/cardholder_authenticator/v2/prod/browser-challenges",
+            "javascript:alert(1)",
+            " javascript:alert(1)",
+            "\tjava\nscript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "//api.mercadopago.com/cardholder_authenticator",
+            "/cardholder_authenticator",
+            "",
+            "ftp://api.mercadopago.com/x",
+            "file:///etc/passwd",
+            "vbscript:msgbox(1)",
+            "blob:https://api.mercadopago.com/1",
+            "https://",
+            // https, but not on Mercado Pago (or with userinfo).
+            "https:\\\\evil.example.com\\x",
+            "https://evil.example.com/x",
+            "https://api.mercadopago.com.evil.example/x",
+            "https://evilmercadopago.com/x",
+            "https://user:pw@evil.example/x",
+            "https://user:pw@api.mercadopago.com/x",
+            "https://user@api.mercadopago.com/x",
+            "https://127.0.0.1/x",
+            "https://[::1]/x",
+            "https://acs.example.com/x\"><script>window.__pwned=11</script>",
+            "https://acs.example.com/x' onload='window.__pwned=12",
+            "https://acs.example.com/x?a=1&b=<b>`",
+        ];
+        for url in must_fail {
+            assert_eq!(
+                challenge_outcome(json!({"external_resource_url": url, "creq": creq})),
+                UNUSABLE_CHALLENGE,
+                "{url:?}"
+            );
+        }
+
+        // What renders is the URL as parsed: the browser posts to exactly the checked host.
+        let must_render = [
+            (
+                "https://api.mercadopago.com/cardholder_authenticator/v2/prod/browser-challenges",
+                "https://api.mercadopago.com/cardholder_authenticator/v2/prod/browser-challenges",
+            ),
+            (
+                "HTTPS://API.MERCADOPAGO.COM/cardholder_authenticator",
+                "https://api.mercadopago.com/cardholder_authenticator",
+            ),
+            (
+                " https://api.mercadopago.com/x ",
+                "https://api.mercadopago.com/x",
+            ),
+            (
+                "https:///api.mercadopago.com/x",
+                "https://api.mercadopago.com/x",
+            ),
+            ("https://mercadopago.com/x", "https://mercadopago.com/x"),
+            (
+                "https://www.mercadopago.com/x?a=1",
+                "https://www.mercadopago.com/x?a=1",
+            ),
+        ];
+        for (url, action) in must_render {
+            assert_eq!(
+                challenge_outcome(json!({"external_resource_url": url, "creq": creq})),
+                format!("AuthenticationPending RENDERED action={action}"),
+                "{url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hostile_mercado_pago_challenge_urls_render_a_sound_page() {
+        let creq = "eyJjcmVxIjoxfQ";
+        for url in HOSTILE_HTTPS_URLS {
+            let handled = handle_challenge(json!({"external_resource_url": url, "creq": creq}))
+                .expect("the challenge is handled");
+            assert_eq!(handled.status, enums::AttemptStatus::AuthenticationPending);
+            let Ok(PaymentsResponseData::TransactionResponse {
+                redirection_data, ..
+            }) = handled.response
+            else {
+                panic!("expected a TransactionResponse for {url:?}");
+            };
+            let Some(RedirectForm::Html { html_data }) = *redirection_data else {
+                panic!("expected an Html redirect form for {url:?}");
+            };
+            let parsed = url::Url::parse(url).unwrap();
+            assert_structure_holds(html_data.peek(), parsed.as_str(), creq, COMPLETE_URL);
+        }
+    }
+
+    #[test]
+    fn authorize_with_an_unusable_three_ds_info_fails_instead_of_waiting() {
+        // Absent, null, not an object, or dropped by the lenient parse (a bad `creq` type):
+        // the buyer could never be shown the challenge.
+        for three_ds_info in [
+            serde_json::Value::Null,
+            json!("x"),
+            json!([]),
+            json!({"external_resource_url": "https://api.mercadopago.com/x", "creq": 5}),
+            json!({"creq": "eyJjcmVxIjoxfQ"}),
+            json!({"external_resource_url": "https://api.mercadopago.com/x"}),
+            json!({"external_resource_url": "https://api.mercadopago.com/x", "creq": null}),
+        ] {
+            assert_eq!(
+                challenge_outcome(three_ds_info.clone()),
+                UNUSABLE_CHALLENGE,
+                "{three_ds_info}"
+            );
+        }
+        let handled = handle_challenge(serde_json::Value::Null).unwrap();
+        let error = handled.response.unwrap_err();
+        assert_eq!(error.connector_transaction_id.as_deref(), Some("123456789"));
+        assert_eq!(error.attempt_status, Some(enums::AttemptStatus::Failure));
+
+        // Only Authorize fails it: a sync or the buyer's return keeps waiting for the
+        // outcome, as before.
+        let payment: MercadopagoPaymentsResponse = serde_json::from_str(
+            r#"{"id":123456789,"status":"pending","status_detail":"pending_challenge",
+                "three_ds_info":null}"#,
+        )
+        .unwrap();
+        let synced: RouterData<PSync, PaymentsSyncData, PaymentsResponseData> =
+            RouterData::try_from(ResponseRouterData {
+                response: MercadopagoPSyncResponse::Payment(Box::new(payment.clone())),
+                data: psync_router_data(),
+                http_code: 200,
+            })
+            .unwrap();
+        assert_eq!(synced.status, enums::AttemptStatus::AuthenticationPending);
+        assert!(synced.response.is_ok());
+        let completed: PaymentsCompleteAuthorizeRouterData =
+            RouterData::try_from(ResponseRouterData {
+                response: payment,
+                data: test_support::complete_authorize_router_data("123456789"),
+                http_code: 200,
+            })
+            .unwrap();
+        assert_eq!(
+            completed.status,
+            enums::AttemptStatus::AuthenticationPending
+        );
+        assert!(completed.response.is_ok());
+    }
+
+    #[test]
+    fn blank_creq_fails_the_attempt() {
+        for creq in ["", " ", " \t\n "] {
+            assert_eq!(
+                challenge_outcome(json!({
+                    "external_resource_url": CHALLENGE_URL,
+                    "creq": creq
+                })),
+                UNUSABLE_CHALLENGE,
+                "{creq:?}"
+            );
+        }
+        // A creq that is merely padded is still sent as given.
+        assert_eq!(
+            challenge_outcome(json!({"external_resource_url": CHALLENGE_URL, "creq": " abc "})),
+            format!("AuthenticationPending RENDERED action={CHALLENGE_URL}")
         );
     }
 }

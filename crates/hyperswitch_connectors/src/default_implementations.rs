@@ -2220,7 +2220,6 @@ default_imp_for_complete_authorize!(
     connectors::Zen,
     connectors::Zsl,
     connectors::CtpMastercard,
-    connectors::Mercadopago,
     connectors::Payway
 );
 
