@@ -1779,7 +1779,7 @@ fn build_challenge_page(
     let origins_js = escape_js_string(&MERCADOPAGO_POST_MESSAGE_ORIGINS.join(","));
     format!(
         r#"<!doctype html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Verifying your card</title>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Verifying your card</title>
 <style>
   body {{ font-family: Arial, Helvetica, sans-serif; text-align: center; padding: 24px; }}
   #mercadopagoChallengeFrame {{ width: 500px; height: 600px; border: 0; max-width: 100%; }}
@@ -1790,17 +1790,33 @@ fn build_challenge_page(
 </style>
 </head>
 <body>
-<p>Verifying your card, please wait&hellip;</p>
+<p id="mercadopagoWaiting">Verifying your card, please wait&hellip;</p>
 <iframe id="mercadopagoChallengeFrame" name="mercadopagoChallengeFrame" title="3-D Secure challenge"></iframe>
 <form id="mercadopagoChallengeForm" method="post" action="{action}" target="mercadopagoChallengeFrame" style="display:none;">
 <input type="hidden" name="creq" value="{creq_html}">
 </form>
-<p id="mercadopagoContinue" style="display:none;"><a href="{continue_href}">Continue</a></p>
+<p id="mercadopagoContinue" style="display:none;"><a href="{continue_href}" id="mercadopagoContinueLink">Continue</a></p>
 <script type="text/javascript">
 (function () {{
   var completeUrl = {complete_url_js};
   var allowedOrigins = {origins_js}.split(",");
   var navigated = false;
+
+  // The page has no buyer locale from the router, so it follows the browser: Spanish and
+  // Portuguese get their own copy, anything else keeps the English markup.
+  var copies = {{
+    es: ["Verificando tu tarjeta", "Estamos verificando tu tarjeta, espera un momento\u2026", "Continuar", "Verificaci\u00f3n 3-D Secure"],
+    pt: ["Verificando seu cart\u00e3o", "Estamos verificando seu cart\u00e3o, aguarde um momento\u2026", "Continuar", "Verifica\u00e7\u00e3o 3-D Secure"]
+  }};
+  var browserLanguage = String((navigator.languages && navigator.languages[0]) || navigator.language || "").toLowerCase().slice(0, 2);
+  var copy = copies[browserLanguage];
+  if (copy) {{
+    document.documentElement.lang = browserLanguage;
+    document.title = copy[0];
+    document.getElementById("mercadopagoWaiting").textContent = copy[1];
+    document.getElementById("mercadopagoContinueLink").textContent = copy[2];
+    document.getElementById("mercadopagoChallengeFrame").title = copy[3];
+  }}
 
   function goToComplete() {{
     if (navigated) {{ return; }}
@@ -4456,6 +4472,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn challenge_page_copy_follows_the_browser_language() {
+        let page = build_challenge_page(
+            "https://api.mercadopago.com/cardholder_authenticator/v2/prod/browser-challenges",
+            "creq-value",
+            "https://router.example.com/payments/pay_1/complete",
+        );
+        // English is the markup default; Spanish and Portuguese are swapped in from the
+        // browser language, written as JavaScript escapes so the page encoding never matters.
+        assert!(page.contains(r#"<html lang="en">"#), "{page}");
+        assert!(page.contains(
+            r#"<p id="mercadopagoWaiting">Verifying your card, please wait&hellip;</p>"#
+        ));
+        assert!(page.contains(r#"id="mercadopagoContinueLink">Continue</a>"#));
+        assert!(page.contains(
+            r#"es: ["Verificando tu tarjeta", "Estamos verificando tu tarjeta, espera un momento\u2026", "Continuar", "Verificaci\u00f3n 3-D Secure"]"#
+        ));
+        assert!(page.contains(
+            r#"pt: ["Verificando seu cart\u00e3o", "Estamos verificando seu cart\u00e3o, aguarde um momento\u2026", "Continuar", "Verifica\u00e7\u00e3o 3-D Secure"]"#
+        ));
+        assert!(page.contains("navigator.languages"));
+        assert!(page.is_ascii(), "copy is escaped, the page stays ASCII");
     }
 
     /// The connector's real Authorize handling (`handle_response`) of a pending challenge with
