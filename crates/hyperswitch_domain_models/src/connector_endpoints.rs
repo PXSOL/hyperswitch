@@ -172,6 +172,7 @@ pub struct Connectors {
     pub unified_authentication_service: ConnectorParams,
     pub vgs: ConnectorParams,
     pub volt: ConnectorParamsWithSecondaryBaseUrl,
+    pub webpay: ConnectorParamsWithSecondaryBaseUrl,
     pub wellsfargo: ConnectorParams,
     pub wellsfargopayout: ConnectorParams,
     pub wise: ConnectorParams,

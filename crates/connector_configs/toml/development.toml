@@ -10217,3 +10217,10 @@ key1 = "API Password"
 [betterpayment.connector_webhook_details]
 merchant_secret = "Webhook Secret"
 additional_secret = "Incoming Webhook Key"
+
+[webpay]
+[[webpay.card_redirect]]
+  payment_method_type = "card_redirect"
+[webpay.connector_auth.BodyKey]
+api_key="API key secret (Tbk-Api-Key-Secret)"
+key1="Commerce code (Tbk-Api-Key-Id)"

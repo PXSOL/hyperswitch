@@ -216,6 +216,7 @@ pub enum Connector {
     // UnifiedAuthenticationService,
     Vgs,
     Volt,
+    Webpay,
     Wellsfargo,
     // Wellsfargopayout,
     Wise,
@@ -493,6 +494,7 @@ impl Connector {
             // | Self::UnifiedAuthenticationService
             | Self::Vgs
             | Self::Volt
+            | Self::Webpay
             | Self::Wellsfargo
             // | Self::Wellsfargopayout
             | Self::Wise

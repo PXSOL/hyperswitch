@@ -549,6 +549,11 @@ vgs.base_url = "https://{{vault_id}}.sandbox.vault-api.verygoodvault.com/"
 vgs.secondary_base_url = "https://auth.verygoodsecurity.com/"
 volt.base_url = "https://gateway.sandbox.volt.io"
 volt.secondary_base_url = "https://api.sandbox.volt.io"
+# webpay (Transbank Webpay Plus): base_url is production and secondary_base_url is the
+# integration environment in every environment; the connector picks one per request from the
+# MCA test_mode flag.
+webpay.base_url = "https://webpay3g.transbank.cl"
+webpay.secondary_base_url = "https://webpay3gint.transbank.cl"
 wellsfargo.base_url = "https://apitest.cybersource.com/"
 wellsfargopayout.base_url = "https://api-sandbox.wellsfargo.com/"
 trustpay.base_url_bank_redirects = "https://aapi.trustpay.eu/"
@@ -1303,6 +1308,10 @@ payjustnow = { country = "ZA", currency = "ZAR" }
 
 [pm_filters.izipay]
 izipay = { currency = "PEN,USD" }
+
+[pm_filters.webpay]
+# No country filter: guests paying a Chilean merchant often have a foreign billing address.
+card_redirect = { currency = "CLP,USD" }
 
 [tokenization]
 jpmorgan = { long_lived_token = false, payment_method = "wallet", payment_method_type = { type = "enable_only", list = "apple_pay,google_pay" }, apple_pay_pre_decrypt_flow = "network_tokenization", google_pay_pre_decrypt_flow = "network_tokenization" }
