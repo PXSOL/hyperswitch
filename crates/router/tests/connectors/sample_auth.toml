@@ -265,6 +265,10 @@ key2 = "Razorpay Secret"
 [itaubank]
 api_key="API Key"
 
+[webpay]
+api_key = "API key secret"
+key1 = "Commerce code"
+
 [wellsfargo]
 api_key = "MyApiKey"
 key1 = "Merchant id"

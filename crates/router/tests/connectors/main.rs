@@ -140,6 +140,7 @@ mod unified_authentication_service;
 mod utils;
 mod vgs;
 mod volt;
+mod webpay;
 mod wellsfargo;
 mod worldpaymodular;
 mod worldpayvantiv;
