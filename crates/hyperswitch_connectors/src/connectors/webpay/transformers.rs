@@ -11,11 +11,18 @@
 use std::collections::HashMap;
 
 use common_enums::{enums, CallConnectorAction};
-use common_utils::{errors::CustomResult, request::Method, types::StringMajorUnit};
+use common_utils::{
+    errors::CustomResult,
+    request::Method,
+    types::{MinorUnit, StringMajorUnit, StringMajorUnitForConnector},
+};
 use error_stack::{report, ResultExt};
 use hyperswitch_domain_models::{
     payment_method_data::{CardRedirectData, PaymentMethodData},
-    router_data::{ConnectorAuthType, ErrorResponse, RouterData},
+    router_data::{
+        ConnectorAuthType, ConnectorReportedActivity, ConnectorReportedRefund,
+        ConnectorResponseData, ErrorResponse, RouterData,
+    },
     router_flow_types::{
         payments::{Authorize, CompleteAuthorize, PSync},
         refunds::Execute,
@@ -33,7 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     types::{RefundsResponseRouterData, ResponseRouterData},
-    utils::get_unimplemented_payment_method_error_message,
+    utils::{convert_back_amount_to_minor_units, get_unimplemented_payment_method_error_message},
 };
 
 const WEBPAY_CONNECTOR_NAME: &str = "Webpay";
@@ -74,6 +81,13 @@ const FORM_ERROR_MESSAGE: &str =
     "Webpay could not process the payment form and sent the buyer back to the store";
 
 const APPROVED_RESPONSE_CODE: i64 = 0;
+
+/// `connector_refund_id` prefixes of the refunds a payment sync reports (see
+/// `reported_activity`). The ids are built on the `buy_order` (at most 26 characters), not on
+/// the 64-character token: Hyperswitch stores such a refund as `ref_webpay_<id>` in the
+/// `refund_id` column, which is `VARCHAR(64)`, so the id must stay within 53 characters.
+const REVERSED_REFUND_ID_PREFIX: &str = "reversed_";
+const NULLIFIED_REFUND_ID_PREFIX: &str = "nullified_";
 
 pub struct WebpayRouterData<T> {
     pub amount: StringMajorUnit,
@@ -620,8 +634,8 @@ fn is_charged(status: enums::AttemptStatus) -> bool {
 ///
 /// A commit is approved only when `response_code` is 0 and `status` is `AUTHORIZED`; anything
 /// else fails. A status read also knows the attempt status: a payment Hyperswitch already
-/// charged stays charged when Transbank reports it reversed or (partially) nullified, since
-/// those are its refunds, which Hyperswitch tracks on their own.
+/// charged stays charged whatever Transbank reports (a reversal or nullification is one of its
+/// refunds, which Hyperswitch tracks on their own).
 fn transaction_outcome(
     response: &WebpayTransactionResponse,
     source: WebpayResponseSource,
@@ -629,22 +643,23 @@ fn transaction_outcome(
 ) -> TransactionOutcome {
     let approved = response.response_code == Some(APPROVED_RESPONSE_CODE);
     match (source, response.status) {
-        (_, WebpayTransactionStatus::Authorized) if approved => {
+        (WebpayResponseSource::Commit, WebpayTransactionStatus::Authorized) if approved => {
             TransactionOutcome::status(enums::AttemptStatus::Charged)
         }
         (WebpayResponseSource::Commit, _) => TransactionOutcome::failure(response),
-        (WebpayResponseSource::Status, WebpayTransactionStatus::Captured) if approved => {
-            TransactionOutcome::status(enums::AttemptStatus::Charged)
-        }
-        (WebpayResponseSource::Status, WebpayTransactionStatus::Initialized) => {
-            TransactionOutcome::status(enums::AttemptStatus::AuthenticationPending)
+        // A status read never downgrades a payment Hyperswitch already charged: reversals and
+        // nullifications are its refunds (reported apart, see `reported_activity`), and no
+        // other status takes back money already taken.
+        (WebpayResponseSource::Status, _) if is_charged(current_status) => {
+            TransactionOutcome::status(current_status)
         }
         (
             WebpayResponseSource::Status,
-            WebpayTransactionStatus::Reversed
-            | WebpayTransactionStatus::Nullified
-            | WebpayTransactionStatus::PartiallyNullified,
-        ) if is_charged(current_status) => TransactionOutcome::status(current_status),
+            WebpayTransactionStatus::Authorized | WebpayTransactionStatus::Captured,
+        ) if approved => TransactionOutcome::status(enums::AttemptStatus::Charged),
+        (WebpayResponseSource::Status, WebpayTransactionStatus::Initialized) => {
+            TransactionOutcome::status(enums::AttemptStatus::AuthenticationPending)
+        }
         (WebpayResponseSource::Status, WebpayTransactionStatus::Unknown) => {
             TransactionOutcome::status(current_status)
         }
@@ -775,6 +790,13 @@ impl
             .connector_transaction_id
             .get_connector_transaction_id()
             .change_context(errors::ConnectorError::MissingConnectorTransactionID)?;
+        let activity = reported_activity(
+            &item.response,
+            &item.data.connector_request_reference_id,
+            item.data.status,
+            item.data.request.amount,
+            item.data.request.currency,
+        );
         let (status, response) = transaction_router_response(
             &item.response,
             WebpayResponseSource::Status,
@@ -782,12 +804,113 @@ impl
             token,
             item.http_code,
         );
-        Ok(Self {
+        let mut router_data = Self {
             status,
             response,
             ..item.data
-        })
+        };
+        if let Some(activity) = activity {
+            match router_data.connector_response.as_mut() {
+                Some(connector_response) => connector_response.set_reported_activity(activity),
+                None => {
+                    router_data.connector_response =
+                        Some(ConnectorResponseData::with_reported_activity(activity));
+                }
+            }
+        }
+        Ok(router_data)
     }
+}
+
+/// A major-unit amount from a Transbank body in the payment's minor units, with the same
+/// convertor the connector sends amounts with (CLP is zero-decimal, USD has cents).
+fn to_minor_units(amount: &serde_json::Number, currency: enums::Currency) -> Option<MinorUnit> {
+    let amount: StringMajorUnit =
+        serde_json::from_value(serde_json::Value::String(amount.to_string())).ok()?;
+    convert_back_amount_to_minor_units(&StringMajorUnitForConnector, amount, currency).ok()
+}
+
+/// How much of the payment Transbank's status says was nullified: the payment amount minus
+/// the `balance` left. `None` (and nothing is reported) unless the balance is present,
+/// converts, is not negative and is below the payment amount, and Transbank's own `amount`,
+/// when present, is this payment's amount.
+fn nullified_total(
+    response: &WebpayTransactionResponse,
+    payment_amount: MinorUnit,
+    currency: enums::Currency,
+) -> Option<i64> {
+    let payment_amount = payment_amount.get_amount_as_i64();
+    let transbank_amount = response
+        .amount
+        .as_ref()
+        .map(|amount| to_minor_units(amount, currency));
+    if matches!(transbank_amount, Some(amount) if amount != Some(MinorUnit::new(payment_amount))) {
+        return None;
+    }
+    let balance = to_minor_units(response.balance.as_ref()?, currency)?.get_amount_as_i64();
+    (0..payment_amount)
+        .contains(&balance)
+        .then_some(payment_amount - balance)
+}
+
+/// The refunds a status read shows for a payment Hyperswitch already charged, made outside
+/// Hyperswitch (on Transbank's portal) or through it; the reconciliation subtracts the ones
+/// Hyperswitch already holds, so its own refunds are never recorded twice.
+///
+/// - `REVERSED` (the whole payment, same day): one refund standing for the remaining balance,
+///   with an id per transaction (its `buy_order`).
+/// - `NULLIFIED` / `PARTIALLY_NULLIFIED`: the cumulative nullified total (payment amount minus
+///   `balance`), with an id per transaction and total, so a repeated sync dedupes and a later,
+///   larger total is recorded as a new refund. Nothing without a consistent `balance`.
+/// - Anything else, or an attempt that is not charged: nothing.
+pub fn reported_activity(
+    response: &WebpayTransactionResponse,
+    buy_order: &str,
+    attempt_status: enums::AttemptStatus,
+    payment_amount: MinorUnit,
+    currency: enums::Currency,
+) -> Option<ConnectorReportedActivity> {
+    if !is_charged(attempt_status) {
+        return None;
+    }
+    let refund = match response.status {
+        WebpayTransactionStatus::Reversed => ConnectorReportedRefund {
+            connector_refund_id: format!("{REVERSED_REFUND_ID_PREFIX}{buy_order}"),
+            // Ignored for a balance refund: the reconciliation computes it.
+            amount: payment_amount,
+            status: enums::RefundStatus::Success,
+            amount_is_remaining_balance: true,
+            amount_is_cumulative_total: false,
+        },
+        WebpayTransactionStatus::Nullified | WebpayTransactionStatus::PartiallyNullified => {
+            let Some(total) = nullified_total(response, payment_amount, currency) else {
+                router_env::logger::warn!(
+                    webpay_status = ?response.status,
+                    balance = ?response.balance,
+                    amount = ?response.amount,
+                    "webpay: nullified payment without a consistent balance; the refunded \
+                     amount is unknown, so it is not reported"
+                );
+                return None;
+            };
+            ConnectorReportedRefund {
+                connector_refund_id: format!("{NULLIFIED_REFUND_ID_PREFIX}{buy_order}_{total}"),
+                amount: MinorUnit::new(total),
+                status: enums::RefundStatus::Success,
+                amount_is_remaining_balance: false,
+                amount_is_cumulative_total: true,
+            }
+        }
+        WebpayTransactionStatus::Initialized
+        | WebpayTransactionStatus::Authorized
+        | WebpayTransactionStatus::Failed
+        | WebpayTransactionStatus::Captured
+        | WebpayTransactionStatus::Unknown => return None,
+    };
+    Some(ConnectorReportedActivity {
+        refunds: vec![refund],
+        dispute: None,
+    })
 }
 
 // ============================================================================
@@ -1953,6 +2076,296 @@ mod tests {
             enums::AttemptStatus::AuthenticationPending
         );
         assert!(router_data.response.is_ok());
+    }
+
+    // ------------------------------------------------------------------
+    // Refunds made outside Hyperswitch, read on the payment sync
+    // ------------------------------------------------------------------
+
+    /// Observed on Transbank's integration environment after nullifying 400 of 1000.
+    const STATUS_PARTIALLY_NULLIFIED: &str = r#"{"vci":"TSY","amount":1000,"status":"PARTIALLY_NULLIFIED","balance":600,"buy_order":"pay_Q3bXmkf8yH2JD6x1Ns9V_1","session_id":"pay_Q3bXmkf8yH2JD6x1Ns9V","card_detail":{"card_number":"6623"},"accounting_date":"1130","transaction_date":"2026-11-30T21:06:55.215Z","authorization_code":"1213","payment_type_code":"VN","response_code":0,"installments_number":0}"#;
+
+    fn sync_in(
+        status: enums::AttemptStatus,
+        currency: enums::Currency,
+        minor_amount: i64,
+        body: &str,
+    ) -> PaymentsSyncRouterData {
+        let mut data = sync_router_data(status);
+        data.request.currency = currency;
+        data.request.amount = MinorUnit::new(minor_amount);
+        RouterData::try_from(ResponseRouterData {
+            response: serde_json::from_str::<WebpayTransactionResponse>(body).unwrap(),
+            data,
+            http_code: 200,
+        })
+        .unwrap()
+    }
+
+    /// `(connector_refund_id, amount, status, remaining_balance, cumulative_total)` of every
+    /// refund the sync reports.
+    fn reported(
+        router_data: &PaymentsSyncRouterData,
+    ) -> Vec<(String, i64, enums::RefundStatus, bool, bool)> {
+        router_data
+            .connector_response
+            .as_ref()
+            .and_then(|connector_response| connector_response.get_reported_activity())
+            .map(|activity| {
+                assert!(activity.dispute.is_none());
+                activity
+                    .refunds
+                    .iter()
+                    .map(|refund| {
+                        (
+                            refund.connector_refund_id.clone(),
+                            refund.amount.get_amount_as_i64(),
+                            refund.status,
+                            refund.amount_is_remaining_balance,
+                            refund.amount_is_cumulative_total,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn assert_charged_and_ok(router_data: &PaymentsSyncRouterData) {
+        assert_eq!(router_data.status, enums::AttemptStatus::Charged);
+        match router_data.response.as_ref() {
+            Ok(PaymentsResponseData::TransactionResponse { resource_id, .. }) => {
+                assert_eq!(resource_id.get_connector_transaction_id().unwrap(), TOKEN);
+            }
+            other => panic!("expected a transaction response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn webpay_settled_payments_are_force_synced_for_external_refunds() {
+        assert!(common_enums::connector_enums::Connector::Webpay
+            .syncs_refunds_and_disputes_on_payment_sync());
+    }
+
+    #[test]
+    fn a_reversed_charged_payment_reports_one_refund_for_the_remaining_balance() {
+        let router_data = sync(enums::AttemptStatus::Charged, STATUS_REVERSED);
+        assert_charged_and_ok(&router_data);
+        assert_eq!(
+            reported(&router_data),
+            vec![(
+                format!("reversed_{ATTEMPT_ID}"),
+                1000,
+                enums::RefundStatus::Success,
+                true,
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn a_nullified_charged_payment_reports_the_refunded_total_with_a_deterministic_id() {
+        let partial = sync(enums::AttemptStatus::Charged, STATUS_PARTIALLY_NULLIFIED);
+        assert_charged_and_ok(&partial);
+        let expected_partial = vec![(
+            format!("nullified_{ATTEMPT_ID}_400"),
+            400,
+            enums::RefundStatus::Success,
+            false,
+            true,
+        )];
+        assert_eq!(reported(&partial), expected_partial);
+        // The same status read again reports the same id, so the reconciliation dedupes it.
+        assert_eq!(
+            reported(&sync(
+                enums::AttemptStatus::Charged,
+                STATUS_PARTIALLY_NULLIFIED
+            )),
+            expected_partial
+        );
+
+        // Nullified in full: a larger total, a new id.
+        let full = sync(enums::AttemptStatus::Charged, STATUS_NULLIFIED);
+        assert_charged_and_ok(&full);
+        assert_eq!(
+            reported(&full),
+            vec![(
+                format!("nullified_{ATTEMPT_ID}_1000"),
+                1000,
+                enums::RefundStatus::Success,
+                false,
+                true
+            )]
+        );
+
+        // NULLIFIED with a balance left reads the same way as PARTIALLY_NULLIFIED.
+        let nullified_with_balance = STATUS_NULLIFIED.replace(r#""balance":0"#, r#""balance":600"#);
+        assert_eq!(
+            reported(&sync(
+                enums::AttemptStatus::Charged,
+                &nullified_with_balance
+            )),
+            expected_partial
+        );
+    }
+
+    #[test]
+    fn reported_refund_ids_fit_the_refund_id_column() {
+        use hyperswitch_domain_models::connector_activity_reconciliation::deterministic_refund_id;
+
+        // Found live: a token-based id (`ref_webpay_nullified_<64-char token>_400`, 90
+        // characters) failed the insert into `refund.refund_id`, which is VARCHAR(64).
+        let longest_buy_order = "HS".to_string() + &"Z".repeat(24);
+        assert_eq!(longest_buy_order.len(), 26);
+        let mut router_data = sync_router_data(enums::AttemptStatus::Charged);
+        router_data.connector_request_reference_id = longest_buy_order.clone();
+        router_data.request.amount = MinorUnit::new(9_999_999_999_999_999);
+        let body = STATUS_PARTIALLY_NULLIFIED
+            .replace(r#""amount":1000"#, r#""amount":9999999999999999"#)
+            .replace(r#""balance":600"#, r#""balance":0"#);
+        let router_data = PaymentsSyncRouterData::try_from(ResponseRouterData {
+            response: serde_json::from_str::<WebpayTransactionResponse>(&body).unwrap(),
+            data: router_data,
+            http_code: 200,
+        })
+        .unwrap();
+        let reversed = sync(enums::AttemptStatus::Charged, STATUS_REVERSED);
+        let ids: Vec<String> = reported(&router_data)
+            .into_iter()
+            .chain(reported(&reversed))
+            .map(|(id, ..)| id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                format!("nullified_{longest_buy_order}_9999999999999999"),
+                format!("reversed_{ATTEMPT_ID}"),
+            ]
+        );
+        for id in ids {
+            let refund_id = deterministic_refund_id("webpay", &id);
+            assert_eq!(refund_id, format!("ref_webpay_{id}"));
+            assert!(refund_id.len() <= 64, "{refund_id}");
+            assert!(id.len() <= 128, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_usd_nullification_is_converted_to_minor_units() {
+        let body = STATUS_PARTIALLY_NULLIFIED
+            .replace(r#""amount":1000"#, r#""amount":10.5"#)
+            .replace(r#""balance":600"#, r#""balance":4.25"#);
+        let router_data = sync_in(
+            enums::AttemptStatus::Charged,
+            enums::Currency::USD,
+            1050,
+            &body,
+        );
+        assert_charged_and_ok(&router_data);
+        assert_eq!(
+            reported(&router_data),
+            vec![(
+                format!("nullified_{ATTEMPT_ID}_625"),
+                625,
+                enums::RefundStatus::Success,
+                false,
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn a_nullification_without_a_consistent_balance_reports_nothing() {
+        for body in [
+            // No balance.
+            STATUS_PARTIALLY_NULLIFIED.replace(r#""balance":600,"#, ""),
+            // More than the payment.
+            STATUS_PARTIALLY_NULLIFIED.replace(r#""balance":600"#, r#""balance":1500"#),
+            // Nothing nullified.
+            STATUS_PARTIALLY_NULLIFIED.replace(r#""balance":600"#, r#""balance":1000"#),
+            // Negative.
+            STATUS_PARTIALLY_NULLIFIED.replace(r#""balance":600"#, r#""balance":-1"#),
+            // Transbank's amount is not this payment's amount.
+            STATUS_PARTIALLY_NULLIFIED.replace(r#""amount":1000"#, r#""amount":2000"#),
+        ] {
+            let router_data = sync(enums::AttemptStatus::Charged, &body);
+            assert_charged_and_ok(&router_data);
+            assert_eq!(reported(&router_data), vec![], "{body}");
+        }
+    }
+
+    #[test]
+    fn an_authorized_charged_payment_reports_nothing() {
+        let router_data = sync(enums::AttemptStatus::Charged, COMMIT_APPROVED);
+        assert_charged_and_ok(&router_data);
+        assert_eq!(reported(&router_data), vec![]);
+    }
+
+    #[test]
+    fn a_status_read_never_downgrades_a_charged_payment() {
+        for body in [STATUS_FAILED, STATUS_INITIALIZED, COMMIT_REJECTED] {
+            let router_data = sync(enums::AttemptStatus::Charged, body);
+            assert_charged_and_ok(&router_data);
+            assert_eq!(reported(&router_data), vec![], "{body}");
+        }
+    }
+
+    #[test]
+    fn syncs_of_attempts_not_charged_keep_their_mapping_and_report_nothing() {
+        let pending = sync(
+            enums::AttemptStatus::AuthenticationPending,
+            STATUS_INITIALIZED,
+        );
+        assert_eq!(pending.status, enums::AttemptStatus::AuthenticationPending);
+        assert!(pending.response.is_ok());
+        assert_eq!(reported(&pending), vec![]);
+
+        let failed = sync(enums::AttemptStatus::AuthenticationPending, STATUS_FAILED);
+        assert_eq!(failed.status, enums::AttemptStatus::Failure);
+        assert_eq!(expect_failure(failed.response.clone()).code, "-4");
+        assert_eq!(reported(&failed), vec![]);
+
+        for body in [STATUS_REVERSED, STATUS_PARTIALLY_NULLIFIED] {
+            for attempt_status in [
+                enums::AttemptStatus::AuthenticationPending,
+                enums::AttemptStatus::Failure,
+            ] {
+                let router_data = sync(attempt_status, body);
+                assert_eq!(router_data.status, enums::AttemptStatus::Failure, "{body}");
+                assert_eq!(reported(&router_data), vec![], "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_status_error_never_sets_an_attempt_status() {
+        use hyperswitch_interfaces::{api::ConnectorIntegration, types::Response};
+
+        // With no attempt status a non-2xx sync error keeps the attempt as it is in the
+        // router, so a charged payment Transbank no longer lets us read (its query window,
+        // 404, 422, 5xx) is never marked failed.
+        for (status_code, body) in [
+            (404, r#"{"error_message":"Transaction not found"}"#),
+            (
+                422,
+                r#"{"error_message":"Invalid value for parameter: token"}"#,
+            ),
+            (500, r#"{"error_message":"Internal error"}"#),
+        ] {
+            let error = ConnectorIntegration::<PSync, PaymentsSyncData, PaymentsResponseData>::get_error_response(
+                crate::connectors::webpay::Webpay::new(),
+                Response {
+                    headers: None,
+                    response: bytes::Bytes::from(body.to_owned()),
+                    status_code,
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(error.attempt_status, None, "{status_code}");
+            assert_eq!(error.status_code, status_code);
+            assert_eq!(error.code, status_code.to_string());
+            assert!(body.contains(&error.message));
+        }
     }
 
     // ------------------------------------------------------------------

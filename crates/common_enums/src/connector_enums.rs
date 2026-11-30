@@ -589,6 +589,8 @@ impl Connector {
     /// sync of a settled attempt reads, so refunds made on the PayPal dashboard are reported.
     /// Payway only reports that a payment was annulled or refunded in full (no refund id or
     /// amount), which a forced sync of a settled attempt turns into one balance refund.
+    /// Webpay's status shows a reversal (one balance refund) or the balance left after
+    /// nullifications made on Transbank's portal (a cumulative refunded total).
     pub fn syncs_refunds_and_disputes_on_payment_sync(self) -> bool {
         matches!(
             self,
@@ -598,6 +600,7 @@ impl Connector {
                 | Self::Stripe
                 | Self::Paypal
                 | Self::Payway
+                | Self::Webpay
         )
     }
 
