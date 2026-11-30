@@ -1425,6 +1425,39 @@ mod tests {
     }
 
     #[test]
+    fn the_connector_body_converts_minor_units_with_its_own_amount_convertor() {
+        use hyperswitch_interfaces::{api::ConnectorIntegration, configs::Connectors};
+
+        // Through the connector itself (`Webpay::new()` and its `StringMajorUnitForConnector`),
+        // so a change of convertor or a zero-decimal regression (CLP sent as `1000.0`, which
+        // Transbank rejects for a CLP commerce) shows up in the exact body sent.
+        let connector = crate::connectors::webpay::Webpay::new();
+        let connectors = Connectors::default();
+        for (currency, minor_amount, expected_amount) in [
+            (enums::Currency::CLP, 1000, "1000"),
+            (enums::Currency::USD, 1050, "10.5"),
+        ] {
+            let router_data = authorize_router_data(currency, minor_amount);
+            let body = ConnectorIntegration::<
+                Authorize,
+                PaymentsAuthorizeData,
+                PaymentsResponseData,
+            >::get_request_body(connector, &router_data, &connectors)
+            .unwrap()
+            .get_inner_value()
+            .peek()
+            .clone();
+            assert_eq!(
+                body,
+                format!(
+                    r#"{{"buy_order":"{ATTEMPT_ID}","session_id":"pay_Q3bXmkf8yH2JD6x1Ns9V","amount":{expected_amount},"return_url":"{COMPLETE_URL}"}}"#
+                ),
+                "{currency}"
+            );
+        }
+    }
+
+    #[test]
     fn create_request_sends_usd_with_its_decimals() {
         let router_data = authorize_router_data(enums::Currency::USD, 1050);
         let request =
