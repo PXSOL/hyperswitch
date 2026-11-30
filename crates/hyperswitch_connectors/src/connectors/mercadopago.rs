@@ -13,18 +13,22 @@ use hyperswitch_domain_models::{
     router_data::{AccessToken, ConnectorAuthType, ErrorResponse, RouterData},
     router_flow_types::{
         access_token_auth::AccessTokenAuth,
-        payments::{Authorize, Capture, PSync, PaymentMethodToken, Session, SetupMandate, Void},
+        payments::{
+            Authorize, Capture, CompleteAuthorize, PSync, PaymentMethodToken, Session,
+            SetupMandate, Void,
+        },
         refunds::{Execute, RSync},
     },
     router_request_types::{
-        AccessTokenRequestData, PaymentMethodTokenizationData, PaymentsAuthorizeData,
-        PaymentsCancelData, PaymentsCaptureData, PaymentsSessionData, PaymentsSyncData,
-        RefundsData, SetupMandateRequestData,
+        AccessTokenRequestData, CompleteAuthorizeData, PaymentMethodTokenizationData,
+        PaymentsAuthorizeData, PaymentsCancelData, PaymentsCaptureData, PaymentsSessionData,
+        PaymentsSyncData, RefundsData, SetupMandateRequestData,
     },
     router_response_types::{PaymentsResponseData, RefundsResponseData},
     types::{
         PaymentsAuthorizeRouterData, PaymentsCancelRouterData, PaymentsCaptureRouterData,
-        PaymentsSyncRouterData, RefundSyncRouterData, RefundsRouterData,
+        PaymentsCompleteAuthorizeRouterData, PaymentsSyncRouterData, RefundSyncRouterData,
+        RefundsRouterData,
     },
 };
 use hyperswitch_interfaces::{
@@ -65,6 +69,7 @@ impl api::ConnectorAccessToken for Mercadopago {}
 impl api::MandateSetup for Mercadopago {}
 impl api::PaymentAuthorize for Mercadopago {}
 impl api::PaymentSync for Mercadopago {}
+impl api::PaymentsCompleteAuthorize for Mercadopago {}
 impl api::PaymentCapture for Mercadopago {}
 impl api::PaymentVoid for Mercadopago {}
 impl api::Refund for Mercadopago {}
@@ -587,6 +592,98 @@ impl ConnectorIntegration<PSync, PaymentsSyncData, PaymentsResponseData> for Mer
             }
         }
 
+        Ok(router_data)
+    }
+
+    fn get_error_response(
+        &self,
+        res: Response,
+        event_builder: Option<&mut ConnectorEvent>,
+    ) -> CustomResult<ErrorResponse, errors::ConnectorError> {
+        self.build_error_response(res, event_builder)
+    }
+}
+
+// ============================================================================
+// Complete Authorize Flow - GET /v1/payments/{id}
+//
+// Reached when the buyer's browser comes back from the hosted 3DS challenge page (see
+// `transformers::build_challenge_page`). Mercado Pago runs the challenge itself, so there is
+// nothing to submit: this is a read-only status query. A payment that still reports
+// `pending_challenge` stays `AuthenticationPending` for a later sync or webhook to finalize.
+// ============================================================================
+
+impl ConnectorIntegration<CompleteAuthorize, CompleteAuthorizeData, PaymentsResponseData>
+    for Mercadopago
+{
+    fn get_headers(
+        &self,
+        req: &PaymentsCompleteAuthorizeRouterData,
+        connectors: &Connectors,
+    ) -> CustomResult<Vec<(String, hyperswitch_masking::Maskable<String>)>, errors::ConnectorError>
+    {
+        self.build_headers(req, connectors)
+    }
+
+    fn get_content_type(&self) -> &'static str {
+        self.common_get_content_type()
+    }
+
+    fn get_url(
+        &self,
+        req: &PaymentsCompleteAuthorizeRouterData,
+        connectors: &Connectors,
+    ) -> CustomResult<String, errors::ConnectorError> {
+        let connector_transaction_id = req
+            .request
+            .connector_transaction_id
+            .clone()
+            .ok_or(errors::ConnectorError::MissingConnectorTransactionID)?;
+        Ok(format!(
+            "{}/v1/payments/{connector_transaction_id}",
+            self.base_url(connectors)
+        ))
+    }
+
+    fn build_request(
+        &self,
+        req: &PaymentsCompleteAuthorizeRouterData,
+        connectors: &Connectors,
+    ) -> CustomResult<Option<Request>, errors::ConnectorError> {
+        Ok(Some(
+            RequestBuilder::new()
+                .method(Method::Get)
+                .url(&types::PaymentsCompleteAuthorizeType::get_url(
+                    self, req, connectors,
+                )?)
+                .attach_default_headers()
+                .headers(types::PaymentsCompleteAuthorizeType::get_headers(
+                    self, req, connectors,
+                )?)
+                .build(),
+        ))
+    }
+
+    fn handle_response(
+        &self,
+        data: &PaymentsCompleteAuthorizeRouterData,
+        event_builder: Option<&mut ConnectorEvent>,
+        res: Response,
+    ) -> CustomResult<PaymentsCompleteAuthorizeRouterData, errors::ConnectorError> {
+        let response: mercadopago::MercadopagoPaymentsResponse = res
+            .response
+            .parse_struct("MercadopagoPaymentsResponse")
+            .change_context(errors::ConnectorError::ResponseDeserializationFailed)?;
+        event_builder.map(|i| i.set_response_body(&response));
+        router_env::logger::info!(connector_response=?response);
+        let mut router_data = RouterData::try_from(ResponseRouterData {
+            response,
+            data: data.clone(),
+            http_code: res.status_code,
+        })?;
+        // Same as PSync: the receipt of the payment is added on top of what the attempt
+        // already stores instead of replacing it.
+        utils::keep_stored_metadata(&mut router_data, data.request.connector_meta.as_ref());
         Ok(router_data)
     }
 
@@ -1232,6 +1329,23 @@ static MERCADOPAGO_SUPPORTED_PAYMENT_METHODS: LazyLock<SupportedPaymentMethods> 
             enums::CaptureMethod::Manual,
         ];
 
+        // Card 3DS: Mercado Pago runs the challenge in an iframe served by Hyperswitch (see
+        // `transformers::build_challenge_page`). Automatic capture only: MP does not support
+        // 3DS with `capture=false`, so a manual-capture attempt goes out without 3DS.
+        let card_specific_features = Some(
+            api_models::feature_matrix::PaymentMethodSpecificFeatures::Card(
+                api_models::feature_matrix::CardSpecificFeatures {
+                    three_ds: enums::FeatureStatus::Supported,
+                    no_three_ds: enums::FeatureStatus::Supported,
+                    supported_card_networks: vec![
+                        enums::CardNetwork::Visa,
+                        enums::CardNetwork::Mastercard,
+                        enums::CardNetwork::AmericanExpress,
+                    ],
+                },
+            ),
+        );
+
         // Add Card Credit payment method
         supported_payment_methods.add(
             enums::PaymentMethod::Card,
@@ -1240,7 +1354,7 @@ static MERCADOPAGO_SUPPORTED_PAYMENT_METHODS: LazyLock<SupportedPaymentMethods> 
                 mandates: enums::FeatureStatus::NotSupported,
                 refunds: enums::FeatureStatus::Supported,
                 supported_capture_methods: supported_capture_methods.clone(),
-                specific_features: None,
+                specific_features: card_specific_features.clone(),
             },
         );
 
@@ -1252,7 +1366,7 @@ static MERCADOPAGO_SUPPORTED_PAYMENT_METHODS: LazyLock<SupportedPaymentMethods> 
                 mandates: enums::FeatureStatus::NotSupported,
                 refunds: enums::FeatureStatus::Supported,
                 supported_capture_methods,
-                specific_features: None,
+                specific_features: card_specific_features,
             },
         );
 
@@ -2996,5 +3110,307 @@ mod tests {
             api_models::webhooks::IncomingWebhookEvent::from(&notification),
             api_models::webhooks::IncomingWebhookEvent::PaymentIntentProcessing
         );
+    }
+
+    // ------------------------------------------------------------------------
+    // Card 3DS through the connector's own entry points.
+    // ------------------------------------------------------------------------
+
+    const CARD_PAYMENT_ID: &str = "150211668619";
+
+    /// A card charge (`POST /v1/payments`) with the given authentication type.
+    fn card_authorize_router_data(
+        auth_type: enums::AuthenticationType,
+    ) -> PaymentsAuthorizeRouterData {
+        let mut router_data = mercadopago::test_support::authorize_router_data(
+            Some(json!({ "payment_method_id": "visa" })),
+            None,
+        );
+        router_data.auth_type = auth_type;
+        router_data.request.complete_authorize_url = Some(hyperswitch_masking::Secret::new(
+            "https://hyperswitch.example.com/payments/pay_mp_1/merchant/authorize/mercadopago"
+                .to_string(),
+        ));
+        router_data
+    }
+
+    /// A card payment waiting for its 3DS challenge, as Mercado Pago answers it.
+    fn challenge_payment_body() -> serde_json::Value {
+        json!({
+            "id": 150211668619_i64,
+            "status": "pending",
+            "status_detail": "pending_challenge",
+            "external_reference": "pxs_mp_1",
+            "three_ds_info": {
+                "external_resource_url":
+                    "https://api.mercadopago.com/cardholder_authenticator/v2/prod/browser-challenges",
+                "creq": "eyJ0aHJlZURTU2VydmVyVHJhbnNJRCI6IjEyMyJ9"
+            },
+            "payment_method": {"id": "visa", "type": "credit_card", "data": {"threeds": "CHALLENGE"}}
+        })
+    }
+
+    #[test]
+    fn three_ds_card_charge_asks_mercado_pago_for_3ds() {
+        let three_ds = card_authorize_router_data(enums::AuthenticationType::ThreeDs);
+        let url =
+            ConnectorIntegration::<Authorize, PaymentsAuthorizeData, PaymentsResponseData>::get_url(
+                Mercadopago::new(),
+                &three_ds,
+                &Connectors::default(),
+            )
+            .expect("the url builds");
+        assert!(url.ends_with("/v1/payments"), "{url}");
+        let body = authorize_body(&three_ds).expect("the card charge builds");
+        assert_eq!(body["three_d_secure_mode"], "optional");
+        assert_eq!(body["binary_mode"], false);
+
+        let plain = authorize_body(&card_authorize_router_data(
+            enums::AuthenticationType::NoThreeDs,
+        ))
+        .expect("the card charge builds");
+        assert!(plain.get("three_d_secure_mode").is_none());
+        assert_eq!(plain["binary_mode"], true);
+    }
+
+    #[test]
+    fn card_challenge_is_handed_to_the_buyer_as_a_page() {
+        let router_data = card_authorize_router_data(enums::AuthenticationType::ThreeDs);
+        let handled =
+            ConnectorIntegration::<Authorize, PaymentsAuthorizeData, PaymentsResponseData>::handle_response(
+                Mercadopago::new(),
+                &router_data,
+                None,
+                connector_response(201, challenge_payment_body()),
+            )
+            .expect("the challenge is handled");
+        assert_eq!(handled.status, enums::AttemptStatus::AuthenticationPending);
+        match handled.response {
+            Ok(PaymentsResponseData::TransactionResponse {
+                resource_id,
+                redirection_data,
+                ..
+            }) => {
+                assert!(matches!(
+                    resource_id,
+                    ResponseId::ConnectorTransactionId(ref id) if id == CARD_PAYMENT_ID
+                ));
+                assert!(matches!(
+                    *redirection_data,
+                    Some(
+                        hyperswitch_domain_models::router_response_types::RedirectForm::Html { .. }
+                    )
+                ));
+            }
+            other => panic!("expected a TransactionResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn complete_authorize_reads_the_payment_back() {
+        let router_data =
+            mercadopago::test_support::complete_authorize_router_data(CARD_PAYMENT_ID);
+        let request = ConnectorIntegration::<
+            CompleteAuthorize,
+            CompleteAuthorizeData,
+            PaymentsResponseData,
+        >::build_request(
+            Mercadopago::new(), &router_data, &Connectors::default()
+        )
+        .expect("the request builds")
+        .expect("a request is sent");
+        assert_eq!(request.method, Method::Get);
+        assert!(
+            request.url.ends_with("/v1/payments/150211668619"),
+            "{}",
+            request.url
+        );
+        assert!(request.body.is_none());
+
+        let handled = ConnectorIntegration::<
+            CompleteAuthorize,
+            CompleteAuthorizeData,
+            PaymentsResponseData,
+        >::handle_response(
+            Mercadopago::new(),
+            &router_data,
+            None,
+            connector_response(
+                200,
+                json!({
+                    "id": 150211668619_i64,
+                    "status": "approved",
+                    "status_detail": "accredited",
+                    "authorization_code": "180644",
+                    "payment_method": {"data": {"threeds": "AUTHENTICATED"}}
+                }),
+            ),
+        )
+        .expect("the payment is handled");
+        assert_eq!(handled.status, enums::AttemptStatus::Charged);
+        match handled.response {
+            Ok(PaymentsResponseData::TransactionResponse {
+                resource_id,
+                redirection_data,
+                connector_metadata,
+                ..
+            }) => {
+                assert!(matches!(
+                    resource_id,
+                    ResponseId::ConnectorTransactionId(ref id) if id == CARD_PAYMENT_ID
+                ));
+                assert!(redirection_data.is_none());
+                assert!(connector_metadata.is_some(), "the receipt is kept");
+            }
+            other => panic!("expected a TransactionResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn complete_authorize_without_a_payment_id_is_refused() {
+        let mut router_data =
+            mercadopago::test_support::complete_authorize_router_data(CARD_PAYMENT_ID);
+        router_data.request.connector_transaction_id = None;
+        let error = ConnectorIntegration::<
+            CompleteAuthorize,
+            CompleteAuthorizeData,
+            PaymentsResponseData,
+        >::get_url(Mercadopago::new(), &router_data, &Connectors::default())
+        .expect_err("no payment to read");
+        assert!(matches!(
+            error.current_context(),
+            errors::ConnectorError::MissingConnectorTransactionID
+        ));
+    }
+
+    #[test]
+    fn card_payment_sync_keeps_a_pending_challenge_waiting() {
+        let request = PaymentsSyncData {
+            connector_transaction_id: ResponseId::ConnectorTransactionId(
+                CARD_PAYMENT_ID.to_string(),
+            ),
+            currency: enums::Currency::ARS,
+            amount: MinorUnit::new(mercadopago::test_support::MINOR_AMOUNT),
+            ..Default::default()
+        };
+        let data: PaymentsSyncRouterData =
+            mercadopago::test_support::router_data(request, None, PaymentAddress::default());
+        let synced =
+            ConnectorIntegration::<PSync, PaymentsSyncData, PaymentsResponseData>::handle_response(
+                Mercadopago::new(),
+                &data,
+                None,
+                connector_response(200, challenge_payment_body()),
+            )
+            .expect("the payment is handled");
+        assert_eq!(synced.status, enums::AttemptStatus::AuthenticationPending);
+        match synced.response {
+            Ok(PaymentsResponseData::TransactionResponse {
+                redirection_data, ..
+            }) => assert!(redirection_data.is_none()),
+            other => panic!("expected a TransactionResponse, got {other:?}"),
+        }
+    }
+
+    /// The URL and body `Authorize` sends for this attempt.
+    fn authorize_wire(router_data: &PaymentsAuthorizeRouterData) -> (String, serde_json::Value) {
+        let url =
+            ConnectorIntegration::<Authorize, PaymentsAuthorizeData, PaymentsResponseData>::get_url(
+                Mercadopago::new(),
+                router_data,
+                &Connectors::default(),
+            )
+            .expect("the url builds");
+        (url, authorize_body(router_data).expect("the body builds"))
+    }
+
+    #[test]
+    fn qr_and_point_orders_are_unchanged_by_three_ds() {
+        for (wallet, metadata) in [
+            (
+                WalletData::MercadoPagoQr {},
+                Some(json!({ "application_fee": 0.1 })),
+            ),
+            (WalletData::MercadoPagoPoint {}, None),
+        ] {
+            let wire_for = |auth_type| {
+                let mut router_data = order_authorize_router_data(
+                    wallet.clone(),
+                    metadata.clone(),
+                    Some(account_metadata()),
+                );
+                router_data.auth_type = auth_type;
+                authorize_wire(&router_data)
+            };
+            let (url, body) = wire_for(enums::AuthenticationType::ThreeDs);
+            assert!(url.ends_with("/v1/orders"), "{url}");
+            assert!(body.get("three_d_secure_mode").is_none(), "{body}");
+            assert_eq!(
+                (url, body),
+                wire_for(enums::AuthenticationType::NoThreeDs),
+                "{wallet:?}"
+            );
+        }
+    }
+
+    /// A card charge as the router fills it for every attempt, with the given metadata.
+    fn routed_card_router_data(
+        metadata: serde_json::Value,
+        auth_type: enums::AuthenticationType,
+        capture_method: Option<enums::CaptureMethod>,
+    ) -> PaymentsAuthorizeRouterData {
+        let mut router_data =
+            mercadopago::test_support::authorize_router_data(Some(metadata), None);
+        router_data.auth_type = auth_type;
+        router_data.request.capture_method = capture_method;
+        router_data.request.complete_authorize_url = Some(hyperswitch_masking::Secret::new(
+            "https://router.example.com/payments/pay_mp_1/merchant/redirect/complete/mercadopago"
+                .to_string(),
+        ));
+        router_data.request.router_return_url = Some(hyperswitch_masking::Secret::new(
+            "https://router.example.com/payments/pay_mp_1/merchant/redirect/response/mercadopago"
+                .to_string(),
+        ));
+        router_data.request.webhook_url =
+            Some("https://router.example.com/webhooks/merchant/mca_1".to_string());
+        router_data.request.email = Some("guest@example.com".parse().expect("an email"));
+        router_data
+    }
+
+    #[test]
+    fn three_ds_manual_capture_lodging_charge_with_a_fee_is_the_no_3ds_charge() {
+        // Mercado Pago runs no 3DS with capture=false: such a charge goes out exactly as the
+        // same charge without 3DS, fee and lodging data included.
+        let lodging = json!({
+            "device_id": "device-1",
+            "application_fee": 1.0,
+            "mercadopago": {
+                "payment_method_id": "master",
+                "issuer_id": "310",
+                "installments": 1,
+                "identification_type": "DNI",
+                "identification_number": "30111222",
+                "payer": {"first_name": "Ana", "last_name": "Gomez", "email": "ana@example.com"},
+                "item": {
+                    "title": "Reserva #123 - Hotel X",
+                    "category_id": "services",
+                    "event_date": "2026-12-20"
+                }
+            }
+        });
+        let wire_for = |auth_type| {
+            authorize_wire(&routed_card_router_data(
+                lodging.clone(),
+                auth_type,
+                Some(enums::CaptureMethod::Manual),
+            ))
+        };
+        let (url, body) = wire_for(enums::AuthenticationType::ThreeDs);
+        assert!(url.ends_with("/v1/payments"), "{url}");
+        assert_eq!(body["application_fee"], 1.0);
+        assert_eq!(body["capture"], false);
+        assert_eq!(body["binary_mode"], true);
+        assert!(body.get("three_d_secure_mode").is_none(), "{body}");
+        assert_eq!((url, body), wire_for(enums::AuthenticationType::NoThreeDs));
     }
 }
