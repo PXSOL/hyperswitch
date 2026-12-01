@@ -3389,6 +3389,7 @@ async fn payment_response_update_tracker<F: Clone, T: types::Capturable>(
                         payment_data.payment_attempt.payment_method_type,
                         payment_data.payment_attempt.connector.as_deref(),
                         payment_data.payment_attempt.get_connector_payment_id(),
+                        payment_data.payment_attempt.connector_metadata.as_ref(),
                     );
 
                     let card_network = payment_data.payment_attempt.extract_card_network();
@@ -4323,10 +4324,11 @@ async fn delete_cvc_after_success(
 /// sync, not this error, decides. `attempt_status` is the one the payment had when the void
 /// was sent.
 ///
-/// It applies to a Stripe Checkout session (the buyer may have just paid it) and to a Mercado
-/// Pago order (QR or Point terminal): whatever Mercado Pago answered, an expired seller token
-/// included, the order was not cancelled there and the customer can still pay it, so failing
-/// the payment here would lose that charge.
+/// It applies to a Stripe Checkout session (the buyer may have just paid it), to a Mercado
+/// Pago order (QR or Point terminal) and to an unpaid Mercado Pago Checkout Pro preference:
+/// whatever Mercado Pago answered, an expired seller token included, the order was not
+/// cancelled (or the preference not expired) there and the customer can still pay it, so
+/// failing the payment here would lose that charge.
 #[cfg(feature = "v1")]
 fn refused_void_keeps_waiting(
     sub_flow: &str,
@@ -4334,11 +4336,17 @@ fn refused_void_keeps_waiting(
     payment_method_type: Option<enums::PaymentMethodType>,
     connector: Option<&str>,
     connector_transaction_id: Option<&str>,
+    connector_metadata: Option<&serde_json::Value>,
 ) -> bool {
     sub_flow == "Void"
         && attempt_status == enums::AttemptStatus::AuthenticationPending
         && (payment_method_type == Some(enums::PaymentMethodType::StripeCheckout)
-            || crate::core::payments::is_mercadopago_order(connector, connector_transaction_id))
+            || crate::core::payments::is_mercadopago_order(connector, connector_transaction_id)
+            || crate::core::payments::is_unpaid_mercadopago_checkout_pro(
+                connector,
+                connector_transaction_id,
+                connector_metadata,
+            ))
 }
 
 /// Builds the post capture void outcome for a connector error. A 5xx does not tell whether the
@@ -6318,13 +6326,34 @@ mod refused_void_tests {
         connector: &str,
         connector_transaction_id: Option<&str>,
     ) -> bool {
+        waiting_void_with_metadata(
+            payment_method_type,
+            connector,
+            connector_transaction_id,
+            None,
+        )
+    }
+
+    /// Same, for an attempt that stores `connector_metadata`.
+    fn waiting_void_with_metadata(
+        payment_method_type: Option<PaymentMethodType>,
+        connector: &str,
+        connector_transaction_id: Option<&str>,
+        connector_metadata: Option<&serde_json::Value>,
+    ) -> bool {
         refused_void_keeps_waiting(
             "Void",
             AttemptStatus::AuthenticationPending,
             payment_method_type,
             Some(connector),
             connector_transaction_id,
+            connector_metadata,
         )
+    }
+
+    /// What a Checkout Pro attempt stores once its preference is created.
+    fn checkout_pro_metadata() -> serde_json::Value {
+        serde_json::json!({ "preference_id": "1963547549-6b18effb-eeba-4daa-9c57-6c916c8f1775" })
     }
 
     #[test]
@@ -6341,6 +6370,7 @@ mod refused_void_tests {
             Some(PaymentMethodType::StripeCheckout),
             Some("stripe"),
             Some("cs_test_a1B2c3D4e5F6g7H8i9J0"),
+            None,
         ));
         assert!(!refused_void_keeps_waiting(
             "Capture",
@@ -6348,6 +6378,7 @@ mod refused_void_tests {
             Some(PaymentMethodType::StripeCheckout),
             Some("stripe"),
             Some("cs_test_a1B2c3D4e5F6g7H8i9J0"),
+            None,
         ));
     }
 
@@ -6374,6 +6405,7 @@ mod refused_void_tests {
             Some(PaymentMethodType::MercadoPago),
             Some("mercadopago"),
             Some(MERCADOPAGO_ORDER_ID),
+            None,
         ));
         for sub_flow in ["PSync", "Capture", "Authorize", "Execute"] {
             assert!(
@@ -6383,6 +6415,7 @@ mod refused_void_tests {
                     Some(PaymentMethodType::MercadoPago),
                     Some("mercadopago"),
                     Some(MERCADOPAGO_ORDER_ID),
+                    None,
                 ),
                 "{sub_flow}"
             );
@@ -6390,22 +6423,36 @@ mod refused_void_tests {
     }
 
     #[test]
-    fn a_mercado_pago_card_or_checkout_pro_attempt_fails_as_before() {
-        // A card payment (numeric id) and Checkout Pro (no id until the buyer pays).
+    fn a_mercado_pago_card_payment_or_an_attempt_without_a_preference_fails_as_before() {
+        // A card payment (numeric id), a paid Checkout Pro attempt (numeric id next to its
+        // preference) and an attempt with no id and no preference.
         assert!(!waiting_void(
             Some(PaymentMethodType::Credit),
             "mercadopago",
             Some("150211668619")
         ));
-        assert!(!waiting_void(
+        assert!(!waiting_void_with_metadata(
             Some(PaymentMethodType::MercadoPago),
             "mercadopago",
-            Some("150211668619")
+            Some("150211668619"),
+            Some(&checkout_pro_metadata())
         ));
         assert!(!waiting_void(
             Some(PaymentMethodType::MercadoPago),
             "mercadopago",
             None
+        ));
+    }
+
+    #[test]
+    fn an_unpaid_checkout_pro_preference_keeps_waiting() {
+        // Mercado Pago refused to expire the preference (or answered without expiring it):
+        // its page can still be paid, so the payment keeps waiting for the buyer.
+        assert!(waiting_void_with_metadata(
+            Some(PaymentMethodType::MercadoPago),
+            "mercadopago",
+            None,
+            Some(&checkout_pro_metadata())
         ));
     }
 
@@ -6427,6 +6474,7 @@ mod refused_void_tests {
             None,
             None,
             Some(MERCADOPAGO_ORDER_ID),
+            None,
         ));
     }
 }

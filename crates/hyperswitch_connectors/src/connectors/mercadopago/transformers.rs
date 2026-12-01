@@ -1141,6 +1141,182 @@ impl Default for MercadopagoCancelRequest {
     }
 }
 
+// ============================================================================
+// Checkout Pro - cancel of an unpaid preference (PUT /checkout/preferences/{id})
+// ============================================================================
+
+/// Key of the Checkout Pro preference id in the attempt's `connector_metadata`, stored when
+/// Authorize creates the preference.
+pub const CHECKOUT_PRO_PREFERENCE_ID_KEY: &str = "preference_id";
+/// Error code of a cancel whose preference Mercado Pago answered without expiring it.
+const CHECKOUT_PRO_NOT_EXPIRED_CODE: &str = "checkout_pro_preference_not_expired";
+const CHECKOUT_PRO_NOT_EXPIRED_MESSAGE: &str =
+    "Mercado Pago did not expire the Checkout Pro preference: its page can still be paid";
+
+/// The Checkout Pro preference an attempt was sent to, read from its `connector_metadata`.
+/// `None` for any other attempt, and for an empty id.
+pub fn checkout_pro_preference_id(connector_metadata: Option<&serde_json::Value>) -> Option<&str> {
+    connector_metadata?
+        .get(CHECKOUT_PRO_PREFERENCE_ID_KEY)?
+        .as_str()
+        .filter(|preference_id| !preference_id.is_empty())
+}
+
+/// The id a flow sends to Mercado Pago for an attempt: its payment or order id once it has
+/// one. A Checkout Pro attempt has none until the buyer pays on the hosted page, so until then
+/// the preference it stores stands in for it; that is what lets its cancel reach Mercado Pago.
+pub fn connector_transaction_id_or_preference(
+    connector_payment_id: Option<&str>,
+    connector_metadata: Option<&serde_json::Value>,
+) -> Option<String> {
+    connector_payment_id
+        .or_else(|| checkout_pro_preference_id(connector_metadata))
+        .map(str::to_string)
+}
+
+/// Whether a cancel targets an unpaid Checkout Pro preference: the id it was given is the
+/// preference the attempt stores. That only happens while the attempt has no payment or order
+/// id (see [`connector_transaction_id_or_preference`]): a paid Checkout Pro attempt has a
+/// numeric payment id, which never equals its preference id (`{collector_id}-{uuid}`), and is
+/// voided as a card payment.
+pub fn is_checkout_pro_preference_void(
+    connector_transaction_id: &str,
+    connector_metadata: Option<&serde_json::Value>,
+) -> bool {
+    checkout_pro_preference_id(connector_metadata) == Some(connector_transaction_id)
+}
+
+/// Body of `PUT /checkout/preferences/{id}` that expires an unpaid preference: its validity
+/// window is moved into the past, so its checkout page stops taking payments.
+#[derive(Debug, Serialize)]
+pub struct MercadopagoPreferenceExpireRequest {
+    pub expires: bool,
+    pub expiration_date_from: String,
+    pub expiration_date_to: String,
+}
+
+impl MercadopagoPreferenceExpireRequest {
+    /// The window ends one minute before `now` (UTC) and starts one minute before that. The
+    /// dates are written as the request verified in the sandbox: milliseconds and a `-00:00`
+    /// offset (`2026-12-01T19:53:38.000-00:00`).
+    pub fn at(
+        now: time::PrimitiveDateTime,
+    ) -> Result<Self, error_stack::Report<errors::ConnectorError>> {
+        let format = time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]-00:00"
+        );
+        let expiration_date_to = now.saturating_sub(time::Duration::minutes(1));
+        let expiration_date_from = expiration_date_to.saturating_sub(time::Duration::minutes(1));
+        let write = |date_time: time::PrimitiveDateTime| {
+            date_time
+                .format(format)
+                .map_err(|_| errors::ConnectorError::RequestEncodingFailed)
+        };
+        Ok(Self {
+            expires: true,
+            expiration_date_from: write(expiration_date_from)?,
+            expiration_date_to: write(expiration_date_to)?,
+        })
+    }
+}
+
+/// What `PUT /checkout/preferences/{id}` answers: the whole preference, of which only what
+/// tells whether it still takes payments is read. Every field is optional, so any answer is
+/// judged instead of failing the cancel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MercadopagoPreferenceExpireResponse {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub expires: Option<bool>,
+    #[serde(default)]
+    pub expiration_date_to: Option<String>,
+    #[serde(default)]
+    pub external_reference: Option<String>,
+}
+
+impl MercadopagoPreferenceExpireResponse {
+    /// Whether the preference no longer takes payments at `now`: it expires, and its window
+    /// ended. A date that does not parse counts as not expired.
+    pub fn is_expired_at(&self, now: time::OffsetDateTime) -> bool {
+        self.expires == Some(true)
+            && self
+                .expiration_date_to
+                .as_deref()
+                .and_then(parse_offset_date_time)
+                .is_some_and(|expiration_date_to| expiration_date_to <= now)
+    }
+}
+
+/// A date-time with an offset, as Mercado Pago writes it (RFC 3339 or ISO 8601).
+fn parse_offset_date_time(value: &str) -> Option<time::OffsetDateTime> {
+    use time::format_description::well_known::{Iso8601, Rfc3339};
+
+    let value = value.trim();
+    time::OffsetDateTime::parse(value, &Rfc3339)
+        .ok()
+        .or_else(|| time::OffsetDateTime::parse(value, &Iso8601::PARSING).ok())
+}
+
+/// The outcome of the cancel of an unpaid Checkout Pro preference, from Mercado Pago's answer.
+///
+/// - Expired by `now`: nobody can pay it any more, so the attempt is voided. No payment
+///   exists, so the attempt keeps no Mercado Pago id (a later sync still searches by
+///   `external_reference`) and its metadata keeps the preference id.
+/// - Anything else: the page can still be paid, so the cancel fails and the attempt keeps the
+///   status it had (waiting for the buyer). The error carries no status: core keeps an unpaid
+///   Checkout Pro attempt waiting, as when Mercado Pago refuses the request outright (see
+///   `refused_void_keeps_waiting` in the router).
+pub(crate) fn preference_expire_response<F, T>(
+    item: ResponseRouterData<F, MercadopagoPreferenceExpireResponse, T, PaymentsResponseData>,
+    now: time::OffsetDateTime,
+) -> RouterData<F, T, PaymentsResponseData> {
+    let preference = item.response;
+    if !preference.is_expired_at(now) {
+        return RouterData {
+            response: Err(ErrorResponse {
+                code: CHECKOUT_PRO_NOT_EXPIRED_CODE.to_string(),
+                message: CHECKOUT_PRO_NOT_EXPIRED_MESSAGE.to_string(),
+                reason: Some(CHECKOUT_PRO_NOT_EXPIRED_MESSAGE.to_string()),
+                status_code: item.http_code,
+                attempt_status: None,
+                connector_transaction_id: None,
+                connector_response_reference_id: None,
+                network_decline_code: None,
+                network_advice_code: None,
+                network_error_message: None,
+                connector_metadata: None,
+            }),
+            ..item.data
+        };
+    }
+    let connector_metadata = preference.id.as_ref().map(|preference_id| {
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            CHECKOUT_PRO_PREFERENCE_ID_KEY.to_string(),
+            serde_json::Value::String(preference_id.clone()),
+        );
+        serde_json::Value::Object(metadata)
+    });
+    RouterData {
+        status: enums::AttemptStatus::Voided,
+        response: Ok(PaymentsResponseData::TransactionResponse {
+            resource_id: ResponseId::NoResponseId,
+            redirection_data: Box::new(None),
+            mandate_reference: Box::new(None),
+            connector_metadata,
+            network_txn_id: None,
+            connector_response_reference_id: preference.external_reference.or(preference.id),
+            incremental_authorization_allowed: None,
+            charges: None,
+            network_txn_link_id: None,
+            payment_account_reference: None,
+            authentication_data: None,
+        }),
+        ..item.data
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum MercadopagoPaymentStatus {
