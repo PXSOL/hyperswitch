@@ -370,7 +370,8 @@ default_imp_for_authorize_session_token!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_payment_settlement_split_create {
@@ -557,7 +558,8 @@ default_imp_for_payment_settlement_split_create!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_calculate_tax {
@@ -744,7 +746,8 @@ default_imp_for_calculate_tax!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_session_update {
@@ -931,7 +934,8 @@ default_imp_for_session_update!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_post_session_tokens {
@@ -1118,7 +1122,8 @@ default_imp_for_post_session_tokens!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_create_order {
@@ -1300,7 +1305,8 @@ default_imp_for_create_order!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_update_metadata {
@@ -1499,7 +1505,8 @@ default_imp_for_update_post_confirm!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 default_imp_for_update_metadata!(
@@ -1672,7 +1679,8 @@ default_imp_for_update_metadata!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_cancel_post_capture {
@@ -1866,7 +1874,8 @@ default_imp_for_cancel_post_capture!(
     connectors::CtpMastercard,
     connectors::Mercadopago,
     connectors::Payway,
-    connectors::Wompi
+    connectors::Wompi,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_cancel_post_capture_sync {
@@ -2060,7 +2069,8 @@ default_imp_for_cancel_post_capture_sync!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 use crate::connectors;
@@ -2404,7 +2414,8 @@ default_imp_for_incremental_authorization!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_extend_authorization {
@@ -2590,7 +2601,8 @@ default_imp_for_extend_authorization!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_create_customer {
@@ -2766,7 +2778,8 @@ default_imp_for_create_customer!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_connector_redirect_response {
@@ -3108,7 +3121,8 @@ default_imp_for_pre_authenticate_steps!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_authenticate_steps{
@@ -3294,7 +3308,8 @@ default_imp_for_authenticate_steps!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_post_authenticate_steps{
@@ -3479,7 +3494,8 @@ default_imp_for_post_authenticate_steps!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_post_processing_steps{
@@ -3667,7 +3683,8 @@ default_imp_for_post_processing_steps!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_approve {
@@ -3856,7 +3873,8 @@ default_imp_for_approve!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_reject {
@@ -4045,7 +4063,8 @@ default_imp_for_reject!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_webhook_source_verification {
@@ -4232,7 +4251,8 @@ default_imp_for_webhook_source_verification!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_accept_dispute {
@@ -4418,7 +4438,8 @@ default_imp_for_accept_dispute!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_submit_evidence {
@@ -4603,7 +4624,8 @@ default_imp_for_submit_evidence!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_defend_dispute {
@@ -4790,7 +4812,8 @@ default_imp_for_defend_dispute!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_fetch_disputes {
@@ -4978,7 +5001,8 @@ default_imp_for_fetch_disputes!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_dispute_sync {
@@ -5166,7 +5190,8 @@ default_imp_for_dispute_sync!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_file_upload {
@@ -5360,7 +5385,8 @@ default_imp_for_file_upload!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_payouts {
@@ -5522,6 +5548,7 @@ default_imp_for_payouts!(
     connectors::CtpMastercard,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Webpay,
     connectors::Mercadopago,
     connectors::Payway
 );
@@ -5705,6 +5732,7 @@ default_imp_for_payouts_create!(
     connectors::CtpMastercard,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Webpay,
     connectors::Mercadopago,
     connectors::Payway
 );
@@ -5888,6 +5916,7 @@ default_imp_for_payouts_retrieve!(
     connectors::CtpMastercard,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Webpay,
     connectors::Mercadopago,
     connectors::Payway
 );
@@ -6075,6 +6104,7 @@ default_imp_for_payouts_eligibility!(
     connectors::CtpMastercard,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Webpay,
     connectors::Mercadopago,
     connectors::Payway
 );
@@ -6249,6 +6279,7 @@ default_imp_for_payouts_fulfill!(
     connectors::CtpMastercard,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Webpay,
     connectors::Mercadopago,
     connectors::Payway
 );
@@ -6434,6 +6465,7 @@ default_imp_for_payouts_cancel!(
     connectors::CtpMastercard,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Webpay,
     connectors::Mercadopago,
     connectors::Payway
 );
@@ -6621,6 +6653,7 @@ default_imp_for_payouts_quote!(
     connectors::CtpMastercard,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Webpay,
     connectors::Mercadopago,
     connectors::Payway
 );
@@ -6807,6 +6840,7 @@ default_imp_for_payouts_recipient!(
     connectors::CtpMastercard,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Webpay,
     connectors::Mercadopago,
     connectors::Payway
 );
@@ -6997,7 +7031,8 @@ default_imp_for_payouts_recipient_account!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 #[cfg(feature = "frm")]
@@ -7184,7 +7219,8 @@ default_imp_for_frm_sale!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 #[cfg(feature = "frm")]
@@ -7370,7 +7406,8 @@ default_imp_for_frm_checkout!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 #[cfg(feature = "frm")]
@@ -7559,7 +7596,8 @@ default_imp_for_po_frm!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 #[cfg(feature = "frm")]
@@ -7745,7 +7783,8 @@ default_imp_for_frm_transaction!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 #[cfg(feature = "frm")]
@@ -7932,7 +7971,8 @@ default_imp_for_frm_fulfillment!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 #[cfg(feature = "frm")]
@@ -8119,7 +8159,8 @@ default_imp_for_frm_record_return!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_revoking_mandates {
@@ -8302,7 +8343,8 @@ default_imp_for_revoking_mandates!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_uas_pre_authentication {
@@ -8489,7 +8531,8 @@ default_imp_for_uas_pre_authentication!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_uas_webhook {
@@ -8675,7 +8718,8 @@ default_imp_for_uas_webhook!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_uas_post_authentication {
@@ -8861,7 +8905,8 @@ default_imp_for_uas_post_authentication!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_uas_authentication_confirmation {
@@ -9048,7 +9093,8 @@ default_imp_for_uas_authentication_confirmation!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_connector_request_id {
@@ -9227,7 +9273,8 @@ default_imp_for_connector_request_id!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 #[cfg(feature = "frm")]
@@ -9405,7 +9452,8 @@ default_imp_for_fraud_check!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_connector_authentication {
@@ -9615,7 +9663,8 @@ default_imp_for_connector_authentication!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_uas_authentication {
@@ -9800,7 +9849,8 @@ default_imp_for_uas_authentication!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_revenue_recovery {
@@ -10000,7 +10050,8 @@ default_imp_for_revenue_recovery_dispute_record_back!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 default_imp_for_revenue_recovery!(
@@ -10174,7 +10225,8 @@ default_imp_for_revenue_recovery!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_subscriptions {
@@ -10412,7 +10464,8 @@ default_imp_for_subscriptions!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 #[cfg(all(feature = "v2", feature = "revenue_recovery"))]
@@ -10601,7 +10654,8 @@ default_imp_for_billing_connector_payment_sync!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 #[cfg(all(feature = "v2", feature = "revenue_recovery"))]
@@ -10782,7 +10836,8 @@ default_imp_for_revenue_recovery_record_back!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 #[cfg(all(feature = "v2", feature = "revenue_recovery"))]
@@ -10972,7 +11027,8 @@ default_imp_for_billing_connector_invoice_sync!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_external_vault {
@@ -11152,7 +11208,8 @@ default_imp_for_external_vault!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_external_vault_insert {
@@ -11339,7 +11396,8 @@ default_imp_for_external_vault_insert!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_gift_card_balance_check {
@@ -11525,7 +11583,8 @@ default_imp_for_gift_card_balance_check!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_external_vault_retrieve {
@@ -11712,7 +11771,8 @@ default_imp_for_external_vault_retrieve!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_external_vault_delete {
@@ -11901,7 +11961,8 @@ default_imp_for_external_vault_delete!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_external_vault_create {
@@ -12089,7 +12150,8 @@ default_imp_for_external_vault_create!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_connector_authentication_token {
@@ -12276,7 +12338,8 @@ default_imp_for_connector_authentication_token!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_external_vault_proxy_payments_create {
@@ -12465,7 +12528,8 @@ default_imp_for_external_vault_proxy_payments_create!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_connector_webhook_register {
@@ -12660,7 +12724,8 @@ default_imp_for_connector_webhook_register!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 #[cfg(feature = "dummy_connector")]
@@ -13667,7 +13732,8 @@ default_imp_for_generate_qr_flow!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_push_notification_flow {
@@ -13855,7 +13921,8 @@ default_imp_for_push_notification_flow!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_pre_authorize_void {
@@ -14050,7 +14117,8 @@ default_imp_for_pre_authorize_void!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 macro_rules! default_imp_for_refund_void_post_refund {
@@ -14254,7 +14322,8 @@ default_imp_for_refund_void_post_refund!(
     connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
-    connectors::Izipay
+    connectors::Izipay,
+    connectors::Webpay
 );
 
 #[cfg(feature = "dummy_connector")]

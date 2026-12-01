@@ -157,6 +157,7 @@ pub mod tsys_transit;
 pub mod unified_authentication_service;
 pub mod vgs;
 pub mod volt;
+pub mod webpay;
 pub mod wellsfargo;
 pub mod wellsfargopayout;
 pub mod wise;
@@ -213,8 +214,8 @@ pub use self::{
     thunes::Thunes, tokenex::Tokenex, tokenio::Tokenio, truelayer::Truelayer, trustly::Trustly,
     trustpay::Trustpay, trustpayments::Trustpayments, tsys::Tsys, tsys_transit::TsysTransit,
     unified_authentication_service::UnifiedAuthenticationService, vgs::Vgs, volt::Volt,
-    wellsfargo::Wellsfargo, wellsfargopayout::Wellsfargopayout, wise::Wise, wompi::Wompi,
-    worldline::Worldline, worldpay::Worldpay, worldpaymodular::Worldpaymodular,
+    webpay::Webpay, wellsfargo::Wellsfargo, wellsfargopayout::Wellsfargopayout, wise::Wise,
+    wompi::Wompi, worldline::Worldline, worldpay::Worldpay, worldpaymodular::Worldpaymodular,
     worldpayraft::Worldpayraft, worldpayvantiv::Worldpayvantiv, worldpayxml::Worldpayxml,
     xendit::Xendit, zen::Zen, zift::Zift, zsl::Zsl,
 };

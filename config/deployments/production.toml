@@ -224,6 +224,11 @@ vgs.base_url = "https://{{vault_id}}.live.vault-api.verygoodvault.com/"
 vgs.secondary_base_url = "https://auth.verygoodsecurity.com/"
 volt.base_url = "https://gateway.volt.io"
 volt.secondary_base_url = "https://api.volt.io"
+# webpay (Transbank Webpay Plus): base_url is production and secondary_base_url is the
+# integration environment in every environment; the connector picks one per request from the
+# MCA test_mode flag.
+webpay.base_url = "https://webpay3g.transbank.cl"
+webpay.secondary_base_url = "https://webpay3gint.transbank.cl"
 wellsfargo.base_url = "https://api.cybersource.com/"
 wellsfargopayout.base_url = "https://api.wellsfargo.com/"
 wise.base_url = "https://api.wise.com/"
@@ -1073,6 +1078,10 @@ wompi = { country = "CO", currency = "COP" }
 
 [pm_filters.izipay]
 izipay = { currency = "PEN,USD" }
+
+[pm_filters.webpay]
+# No country filter: guests paying a Chilean merchant often have a foreign billing address.
+card_redirect = { currency = "CLP,USD" }
 
 #tokenization configuration which describe token lifetime and payment method for specific connector
 [tokenization]

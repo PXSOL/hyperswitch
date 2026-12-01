@@ -370,6 +370,7 @@ pub enum RoutableConnectors {
     // UnifiedAuthenticationService,
     // Vgs
     Volt,
+    Webpay,
     Wellsfargo,
     // Wellsfargopayout,
     Wise,
@@ -542,6 +543,7 @@ impl TryFrom<Connector> for RoutableConnectors {
             Connector::Tsys => Ok(Self::Tsys),
             Connector::TsysTransit => Ok(Self::TsysTransit),
             Connector::Volt => Ok(Self::Volt),
+            Connector::Webpay => Ok(Self::Webpay),
             Connector::Wellsfargo => Ok(Self::Wellsfargo),
             Connector::Wise => Ok(Self::Wise),
             Connector::Wompi => Ok(Self::Wompi),
@@ -736,6 +738,7 @@ impl From<RoutableConnectors> for Connector {
             RoutableConnectors::Tsys => Self::Tsys,
             RoutableConnectors::TsysTransit => Self::TsysTransit,
             RoutableConnectors::Volt => Self::Volt,
+            RoutableConnectors::Webpay => Self::Webpay,
             RoutableConnectors::Wellsfargo => Self::Wellsfargo,
             RoutableConnectors::Wise => Self::Wise,
             RoutableConnectors::Wompi => Self::Wompi,

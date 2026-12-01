@@ -653,6 +653,11 @@ impl ConnectorAuthTypeAndMetadataValidation<'_> {
                 volt::transformers::VoltAuthType::try_from(self.auth_type)?;
                 Ok(())
             }
+            api_enums::Connector::Webpay => {
+                webpay::transformers::WebpayAuthType::try_from(self.auth_type)?;
+                webpay::transformers::WebpayAccountConfig::try_from(self.connector_meta_data)?;
+                Ok(())
+            }
             api_enums::Connector::Wellsfargo => {
                 wellsfargo::transformers::WellsfargoAuthType::try_from(self.auth_type)?;
                 Ok(())

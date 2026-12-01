@@ -102,10 +102,11 @@ fn is_link_candidate_status(status: common_enums::enums::RefundStatus) -> bool {
     )
 }
 
-/// The `refund_id` column is `VARCHAR(255)`
-/// (`migrations/2022-09-29-084920_create_initial_tables/up.sql`), unique on
+/// The `refund_id` column is `VARCHAR(64)`: created as `VARCHAR(255)` in
+/// `migrations/2022-09-29-084920_create_initial_tables/up.sql` and reduced by
+/// `migrations/2022-12-20-065945_reduce_size_of_varchar_columns/up.sql`. Unique on
 /// `(refund_id, merchant_id)`.
-pub const REFUND_ID_COLUMN_MAX_LEN: usize = 255;
+pub const REFUND_ID_COLUMN_MAX_LEN: usize = 64;
 
 /// Deterministic refund id Hyperswitch assigns to a refund it discovers on
 /// sync instead of one initiated through Hyperswitch: `ref_<connector>_<id>`,
@@ -621,6 +622,24 @@ mod tests {
         let id = deterministic_refund_id("mercadopago", &long_id);
         assert!(id.len() <= REFUND_ID_COLUMN_MAX_LEN);
         assert!(!id.contains(&long_id));
+    }
+
+    /// `refund.refund_id` is `VARCHAR(64)`: an id of exactly 64 characters is kept and one
+    /// of 65 falls back to a generated id that fits, instead of failing the insert.
+    #[test]
+    fn deterministic_id_fits_the_64_character_refund_id_column() {
+        // "ref_mercadopago_" is 16 characters.
+        let fits = "x".repeat(48);
+        assert_eq!(
+            deterministic_refund_id("mercadopago", &fits),
+            format!("ref_mercadopago_{fits}")
+        );
+
+        let too_long = "x".repeat(49);
+        let id = deterministic_refund_id("mercadopago", &too_long);
+        assert!(id.len() <= 64, "{id} does not fit VARCHAR(64)");
+        assert!(id.starts_with("ref_"));
+        assert!(!id.contains(&too_long));
     }
 
     fn reported_dispute(status: DisputeStatus, stage: DisputeStage) -> ConnectorReportedDispute {

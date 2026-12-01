@@ -475,6 +475,9 @@ impl FeatureMatrixConnectorData {
                 // ))),
                 enums::Connector::Vgs => Ok(ConnectorEnum::Old(Box::new(&connector::Vgs))),
                 enums::Connector::Volt => Ok(ConnectorEnum::Old(Box::new(connector::Volt::new()))),
+                enums::Connector::Webpay => {
+                    Ok(ConnectorEnum::Old(Box::new(connector::Webpay::new())))
+                }
                 enums::Connector::Wellsfargo => {
                     Ok(ConnectorEnum::Old(Box::new(connector::Wellsfargo::new())))
                 }

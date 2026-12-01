@@ -10217,3 +10217,23 @@ key1 = "API Password"
 [betterpayment.connector_webhook_details]
 merchant_secret = "Webhook Secret"
 additional_secret = "Incoming Webhook Key"
+
+[webpay]
+[[webpay.card_redirect]]
+  payment_method_type = "card_redirect"
+[webpay.connector_auth.BodyKey]
+api_key="API key secret (Tbk-Api-Key-Secret)"
+key1="Commerce code (Tbk-Api-Key-Id); for Webpay Plus Mall, the mall (parent) code"
+[webpay.metadata.commerce_currency]
+name="commerce_currency"
+label="Currency the commerce code charges (CLP unless Transbank issued a USD code)"
+placeholder="CLP"
+required=false
+type="Select"
+options=["CLP","USD"]
+[webpay.metadata.mall_child_commerce_code]
+name="mall_child_commerce_code"
+label="Webpay Plus Mall store (child) commerce code; leave empty unless the account is a Mall"
+placeholder="Enter the store commerce code"
+required=false
+type="Text"

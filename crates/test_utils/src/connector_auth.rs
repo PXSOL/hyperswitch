@@ -160,6 +160,7 @@ pub struct ConnectorAuthentication {
     pub unified_authentication_service: Option<HeaderKey>,
     pub vgs: Option<SignatureKey>,
     pub volt: Option<HeaderKey>,
+    pub webpay: Option<BodyKey>,
     pub wellsfargo: Option<HeaderKey>,
     // pub wellsfargopayout: Option<HeaderKey>,
     pub wise: Option<BodyKey>,

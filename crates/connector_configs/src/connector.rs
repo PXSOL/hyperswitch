@@ -186,6 +186,10 @@ pub struct ConfigMetadata {
     pub pull_mechanism_for_external_3ds_enabled: Option<InputData>,
     pub enable_stc: Option<InputData>,
     pub klarna_region: Option<InputData>,
+    /// Webpay Plus Mall: the store (child) commerce code.
+    pub mall_child_commerce_code: Option<InputData>,
+    /// Webpay: the currency the commerce code charges (CLP or USD).
+    pub commerce_currency: Option<InputData>,
     pub region: Option<InputData>,
     pub pricing_type: Option<InputData>,
     pub source_balance_account: Option<InputData>,
@@ -478,6 +482,7 @@ pub struct ConnectorConfig {
     pub tsys_transit: Option<ConnectorTomlConfig>,
     pub vgs: Option<ConnectorTomlConfig>,
     pub volt: Option<ConnectorTomlConfig>,
+    pub webpay: Option<ConnectorTomlConfig>,
     pub wellsfargo: Option<ConnectorTomlConfig>,
     #[cfg(feature = "payouts")]
     pub wise_payout: Option<ConnectorTomlConfig>,
@@ -757,6 +762,7 @@ impl ConnectorConfig {
             Connector::TsysTransit => Ok(connector_data.tsys_transit),
             Connector::Vgs => Ok(connector_data.vgs),
             Connector::Volt => Ok(connector_data.volt),
+            Connector::Webpay => Ok(connector_data.webpay),
             Connector::Wellsfargo => Ok(connector_data.wellsfargo),
             Connector::Wise => Err("Use get_payout_connector_config".to_string()),
             Connector::Wompi => Ok(connector_data.wompi),
