@@ -186,6 +186,8 @@ pub struct ConfigMetadata {
     pub pull_mechanism_for_external_3ds_enabled: Option<InputData>,
     pub enable_stc: Option<InputData>,
     pub klarna_region: Option<InputData>,
+    /// Webpay Plus Mall: the store (child) commerce code.
+    pub mall_child_commerce_code: Option<InputData>,
     pub region: Option<InputData>,
     pub pricing_type: Option<InputData>,
     pub source_balance_account: Option<InputData>,

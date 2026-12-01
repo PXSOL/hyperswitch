@@ -40,7 +40,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     types::{RefundsResponseRouterData, ResponseRouterData},
-    utils::{convert_back_amount_to_minor_units, get_unimplemented_payment_method_error_message},
+    utils::{
+        convert_back_amount_to_minor_units, get_unimplemented_payment_method_error_message,
+        keep_stored_metadata,
+    },
 };
 
 const WEBPAY_CONNECTOR_NAME: &str = "Webpay";
@@ -151,6 +154,112 @@ impl WebpayEnvironment {
 }
 
 // ============================================================================
+// Account configuration (MCA metadata)
+// ============================================================================
+
+/// MCA metadata key: the store (child) commerce code of a Webpay Plus Mall account. The
+/// account's commerce code (`BodyKey.key1`) is then the mall (parent) code, the one Transbank
+/// authenticates in the headers. Without it the account is a plain Webpay Plus commerce.
+pub const MALL_CHILD_COMMERCE_CODE_KEY: &str = "mall_child_commerce_code";
+/// Attempt metadata key: the store buy order of a Mall payment, kept with the store code so
+/// refunds and syncs never depend on the account metadata as it is later.
+pub const MALL_CHILD_BUY_ORDER_KEY: &str = "mall_child_buy_order";
+
+/// What the merchant connector account declares in its metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebpayAccountConfig {
+    /// Webpay Plus Mall: the store (child) commerce code.
+    pub mall_child_commerce_code: Option<String>,
+}
+
+fn metadata_string(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    config: &'static str,
+) -> CustomResult<Option<String>, errors::ConnectorError> {
+    match object.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) => {
+            let value = value.trim();
+            Ok((!value.is_empty()).then(|| value.to_string()))
+        }
+        Some(_) => Err(errors::ConnectorError::InvalidConnectorConfig { config }.into()),
+    }
+}
+
+impl TryFrom<&Option<common_utils::pii::SecretSerdeValue>> for WebpayAccountConfig {
+    type Error = error_stack::Report<errors::ConnectorError>;
+
+    fn try_from(
+        metadata: &Option<common_utils::pii::SecretSerdeValue>,
+    ) -> Result<Self, Self::Error> {
+        const CHILD_CONFIG: &str =
+            "mall_child_commerce_code (the store commerce code, digits only)";
+        let empty = serde_json::Map::new();
+        let object = match metadata.as_ref().map(|metadata| metadata.peek()) {
+            None | Some(serde_json::Value::Null) => &empty,
+            Some(serde_json::Value::Object(object)) => object,
+            Some(_) => {
+                return Err(errors::ConnectorError::InvalidConnectorConfig {
+                    config: "metadata (an object)",
+                }
+                .into())
+            }
+        };
+        let mall_child_commerce_code =
+            metadata_string(object, MALL_CHILD_COMMERCE_CODE_KEY, CHILD_CONFIG)?;
+        if mall_child_commerce_code
+            .as_deref()
+            .is_some_and(|code| !code.chars().all(|c| c.is_ascii_digit()))
+        {
+            return Err(errors::ConnectorError::InvalidConnectorConfig {
+                config: CHILD_CONFIG,
+            }
+            .into());
+        }
+        Ok(Self {
+            mall_child_commerce_code,
+        })
+    }
+}
+
+/// The store buy order of a Mall payment: `c` + the last 25 characters of the mall buy order
+/// (Transbank's limit is 26), so it stays readable and unique per attempt. When that would be
+/// the mall buy order itself (a 26-character one starting with `c`), a hash-based one instead.
+pub fn mall_child_buy_order(parent: &str) -> String {
+    let skip = parent
+        .chars()
+        .count()
+        .saturating_sub(BUY_ORDER_MAX_LENGTH - 1);
+    let candidate: String = std::iter::once('c')
+        .chain(parent.chars().skip(skip))
+        .collect();
+    if candidate != parent && is_valid_buy_order(&candidate) {
+        candidate
+    } else {
+        // `#` is not a buy order character, so this always takes the hashed form.
+        buy_order_from_attempt_id(&format!("{parent}#mall-store"))
+    }
+}
+
+/// The store code and buy order a Mall payment stored on its attempt, if it is one.
+fn stored_mall_store(stored: Option<&serde_json::Value>) -> Option<(String, String)> {
+    let object = stored?.as_object()?;
+    let text = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    Some((
+        text(MALL_CHILD_COMMERCE_CODE_KEY)?,
+        text(MALL_CHILD_BUY_ORDER_KEY)?,
+    ))
+}
+
+// ============================================================================
 // Identifiers
 // ============================================================================
 
@@ -243,12 +352,24 @@ fn validate_capture_method(
 // Authorize: create the transaction
 // ============================================================================
 
+/// A plain commerce sends `amount`; a Mall one sends no `amount` and one `details` entry
+/// with the store (the order of the fields is the one Transbank documents).
 #[derive(Debug, Serialize, PartialEq)]
 pub struct WebpayCreateRequest {
     pub buy_order: String,
     pub session_id: String,
-    pub amount: serde_json::Number,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<serde_json::Number>,
     pub return_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Vec<WebpayMallDetailRequest>>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct WebpayMallDetailRequest {
+    pub amount: serde_json::Number,
+    pub commerce_code: String,
+    pub buy_order: String,
 }
 
 impl TryFrom<&WebpayRouterData<&PaymentsAuthorizeRouterData>> for WebpayCreateRequest {
@@ -268,6 +389,7 @@ impl TryFrom<&WebpayRouterData<&PaymentsAuthorizeRouterData>> for WebpayCreateRe
             }
         }
         validate_currency(router_data.request.currency)?;
+        let account = WebpayAccountConfig::try_from(&router_data.connector_meta_data)?;
         validate_capture_method(router_data.request.capture_method)?;
 
         let buy_order = router_data.connector_request_reference_id.clone();
@@ -295,11 +417,24 @@ impl TryFrom<&WebpayRouterData<&PaymentsAuthorizeRouterData>> for WebpayCreateRe
             .attach_printable("Webpay accepts a return_url of at most 256 characters");
         }
 
+        let amount = to_webpay_amount(&item.amount)?;
+        let (amount, details) = match account.mall_child_commerce_code {
+            Some(commerce_code) => (
+                None,
+                Some(vec![WebpayMallDetailRequest {
+                    amount,
+                    commerce_code,
+                    buy_order: mall_child_buy_order(&buy_order),
+                }]),
+            ),
+            None => (Some(amount), None),
+        };
         Ok(Self {
-            buy_order,
             session_id: session_id_from_payment_id(&router_data.payment_id),
-            amount: to_webpay_amount(&item.amount)?,
+            buy_order,
+            amount,
             return_url,
+            details,
         })
     }
 }
@@ -343,13 +478,22 @@ impl
             form_fields: HashMap::from([(TOKEN_WS.to_string(), Secret::new(token.clone()))]),
         };
         let buy_order = item.data.connector_request_reference_id.clone();
+        // A Mall payment keeps its store code and buy order on the attempt, for its refunds.
+        let connector_metadata = WebpayAccountConfig::try_from(&item.data.connector_meta_data)?
+            .mall_child_commerce_code
+            .map(|commerce_code| {
+                serde_json::json!({
+                    MALL_CHILD_COMMERCE_CODE_KEY: commerce_code,
+                    MALL_CHILD_BUY_ORDER_KEY: mall_child_buy_order(&buy_order),
+                })
+            });
         Ok(Self {
             status: enums::AttemptStatus::AuthenticationPending,
             response: Ok(PaymentsResponseData::TransactionResponse {
                 resource_id: ResponseId::ConnectorTransactionId(token),
                 redirection_data: Box::new(Some(redirect_form)),
                 mandate_reference: Box::new(None),
-                connector_metadata: None,
+                connector_metadata,
                 network_txn_id: None,
                 connector_response_reference_id: Some(buy_order),
                 incremental_authorization_allowed: None,
@@ -548,12 +692,14 @@ pub struct WebpayCardDetail {
     pub card_number: Option<String>,
 }
 
-/// Body of both the commit and the status.
+/// Body of both the commit and the status. A Mall transaction carries the outcome in
+/// `details` (one entry per store; this connector creates one) instead of at the top level.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct WebpayTransactionResponse {
     pub vci: Option<String>,
     pub amount: Option<serde_json::Number>,
-    pub status: WebpayTransactionStatus,
+    #[serde(default)]
+    pub status: Option<WebpayTransactionStatus>,
     pub buy_order: Option<String>,
     pub session_id: Option<String>,
     pub card_detail: Option<WebpayCardDetail>,
@@ -565,6 +711,69 @@ pub struct WebpayTransactionResponse {
     pub installments_amount: Option<serde_json::Number>,
     pub installments_number: Option<i64>,
     pub balance: Option<serde_json::Number>,
+    pub details: Option<Vec<WebpayTransactionDetail>>,
+}
+
+/// One store of a Mall transaction.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WebpayTransactionDetail {
+    pub amount: Option<serde_json::Number>,
+    #[serde(default)]
+    pub status: Option<WebpayTransactionStatus>,
+    pub authorization_code: Option<String>,
+    pub payment_type_code: Option<String>,
+    pub response_code: Option<i64>,
+    pub installments_amount: Option<serde_json::Number>,
+    pub installments_number: Option<i64>,
+    pub commerce_code: Option<String>,
+    pub buy_order: Option<String>,
+    pub balance: Option<serde_json::Number>,
+}
+
+/// The outcome of a transaction body, wherever it lives: the top level of a plain commerce,
+/// the (single) store detail of a Mall one.
+#[derive(Debug)]
+pub struct WebpayTransaction {
+    pub status: WebpayTransactionStatus,
+    pub response_code: Option<i64>,
+    pub amount: Option<serde_json::Number>,
+    pub balance: Option<serde_json::Number>,
+    pub authorization_code: Option<String>,
+    pub payment_type_code: Option<String>,
+    pub installments_number: Option<i64>,
+    /// The mall buy order (the top level), as the reference of the attempt.
+    pub buy_order: Option<String>,
+    /// Mall only: the store code and buy order Transbank reports.
+    pub mall_store: Option<(String, String)>,
+}
+
+impl WebpayTransactionResponse {
+    pub fn transaction(&self) -> WebpayTransaction {
+        match self.details.as_ref().and_then(|details| details.first()) {
+            Some(detail) => WebpayTransaction {
+                status: detail.status.unwrap_or(WebpayTransactionStatus::Unknown),
+                response_code: detail.response_code,
+                amount: detail.amount.clone(),
+                balance: detail.balance.clone(),
+                authorization_code: detail.authorization_code.clone(),
+                payment_type_code: detail.payment_type_code.clone(),
+                installments_number: detail.installments_number,
+                buy_order: self.buy_order.clone(),
+                mall_store: detail.commerce_code.clone().zip(detail.buy_order.clone()),
+            },
+            None => WebpayTransaction {
+                status: self.status.unwrap_or(WebpayTransactionStatus::Unknown),
+                response_code: self.response_code,
+                amount: self.amount.clone(),
+                balance: self.balance.clone(),
+                authorization_code: self.authorization_code.clone(),
+                payment_type_code: self.payment_type_code.clone(),
+                installments_number: self.installments_number,
+                buy_order: self.buy_order.clone(),
+                mall_store: None,
+            },
+        }
+    }
 }
 
 /// Where a transaction body came from: a commit made now, or a read (status).
@@ -600,7 +809,7 @@ impl TransactionOutcome {
         }
     }
 
-    fn failure(response: &WebpayTransactionResponse) -> Self {
+    fn failure(response: &WebpayTransaction) -> Self {
         let (code, message) = match response.response_code {
             Some(code) if code != APPROVED_RESPONSE_CODE => {
                 (code.to_string(), response_code_message(code))
@@ -637,7 +846,7 @@ fn is_charged(status: enums::AttemptStatus) -> bool {
 /// charged stays charged whatever Transbank reports (a reversal or nullification is one of its
 /// refunds, which Hyperswitch tracks on their own).
 fn transaction_outcome(
-    response: &WebpayTransactionResponse,
+    response: &WebpayTransaction,
     source: WebpayResponseSource,
     current_status: enums::AttemptStatus,
 ) -> TransactionOutcome {
@@ -668,7 +877,7 @@ fn transaction_outcome(
 }
 
 fn transaction_router_response(
-    response: &WebpayTransactionResponse,
+    response: &WebpayTransaction,
     source: WebpayResponseSource,
     current_status: enums::AttemptStatus,
     token: String,
@@ -698,11 +907,24 @@ fn transaction_router_response(
         ),
         None => {
             let connector_metadata = (outcome.status == enums::AttemptStatus::Charged).then(|| {
-                serde_json::json!({
+                let mut metadata = serde_json::json!({
                     "authorization_code": response.authorization_code,
                     "payment_type_code": response.payment_type_code,
                     "installments_number": response.installments_number,
-                })
+                });
+                if let (Some((commerce_code, buy_order)), Some(object)) =
+                    (response.mall_store.as_ref(), metadata.as_object_mut())
+                {
+                    object.insert(
+                        MALL_CHILD_COMMERCE_CODE_KEY.to_string(),
+                        commerce_code.clone().into(),
+                    );
+                    object.insert(
+                        MALL_CHILD_BUY_ORDER_KEY.to_string(),
+                        buy_order.clone().into(),
+                    );
+                }
+                metadata
             });
             (
                 outcome.status,
@@ -750,17 +972,21 @@ impl
             WebpayCompleteAction::StatusCheck { .. } => WebpayResponseSource::Status,
         };
         let (status, response) = transaction_router_response(
-            &item.response,
+            &item.response.transaction(),
             source,
             item.data.status,
             action.token().to_string(),
             item.http_code,
         );
-        Ok(Self {
+        let stored = item.data.request.connector_meta.clone();
+        let mut router_data = Self {
             status,
             response,
             ..item.data
-        })
+        };
+        // The commit's keys over what the attempt stored (a Mall payment's store data).
+        keep_stored_metadata(&mut router_data, stored.as_ref());
+        Ok(router_data)
     }
 }
 
@@ -790,25 +1016,28 @@ impl
             .connector_transaction_id
             .get_connector_transaction_id()
             .change_context(errors::ConnectorError::MissingConnectorTransactionID)?;
+        let transaction = item.response.transaction();
         let activity = reported_activity(
-            &item.response,
+            &transaction,
             &item.data.connector_request_reference_id,
             item.data.status,
             item.data.request.amount,
             item.data.request.currency,
         );
         let (status, response) = transaction_router_response(
-            &item.response,
+            &transaction,
             WebpayResponseSource::Status,
             item.data.status,
             token,
             item.http_code,
         );
+        let stored = item.data.request.connector_meta.clone();
         let mut router_data = Self {
             status,
             response,
             ..item.data
         };
+        keep_stored_metadata(&mut router_data, stored.as_ref());
         if let Some(activity) = activity {
             match router_data.connector_response.as_mut() {
                 Some(connector_response) => connector_response.set_reported_activity(activity),
@@ -835,7 +1064,7 @@ fn to_minor_units(amount: &serde_json::Number, currency: enums::Currency) -> Opt
 /// converts, is not negative and is below the payment amount, and Transbank's own `amount`,
 /// when present, is this payment's amount.
 fn nullified_total(
-    response: &WebpayTransactionResponse,
+    response: &WebpayTransaction,
     payment_amount: MinorUnit,
     currency: enums::Currency,
 ) -> Option<i64> {
@@ -864,7 +1093,7 @@ fn nullified_total(
 ///   larger total is recorded as a new refund. Nothing without a consistent `balance`.
 /// - Anything else, or an attempt that is not charged: nothing.
 pub fn reported_activity(
-    response: &WebpayTransactionResponse,
+    response: &WebpayTransaction,
     buy_order: &str,
     attempt_status: enums::AttemptStatus,
     payment_amount: MinorUnit,
@@ -917,8 +1146,15 @@ pub fn reported_activity(
 // Refunds
 // ============================================================================
 
+/// A plain commerce sends the amount; a Mall payment also names its store and store buy
+/// order, read from what the payment stored at authorize (never from the account metadata,
+/// which may have changed since).
 #[derive(Debug, Serialize, PartialEq)]
 pub struct WebpayRefundRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commerce_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buy_order: Option<String>,
     pub amount: serde_json::Number,
 }
 
@@ -926,10 +1162,37 @@ impl<F> TryFrom<&WebpayRouterData<&RefundsRouterData<F>>> for WebpayRefundReques
     type Error = error_stack::Report<errors::ConnectorError>;
 
     fn try_from(item: &WebpayRouterData<&RefundsRouterData<F>>) -> Result<Self, Self::Error> {
-        validate_currency(item.router_data.request.currency)?;
-        Ok(Self {
-            amount: to_webpay_amount(&item.amount)?,
-        })
+        let router_data = item.router_data;
+        validate_currency(router_data.request.currency)?;
+        let amount = to_webpay_amount(&item.amount)?;
+        match stored_mall_store(router_data.request.connector_metadata.as_ref()) {
+            Some((commerce_code, buy_order)) => Ok(Self {
+                commerce_code: Some(commerce_code),
+                buy_order: Some(buy_order),
+                amount,
+            }),
+            None => {
+                // A Mall account's payment without its store data cannot be refunded: a plain
+                // refund would be refused by Transbank anyway.
+                if WebpayAccountConfig::try_from(&router_data.connector_meta_data)
+                    .ok()
+                    .and_then(|account| account.mall_child_commerce_code)
+                    .is_some()
+                {
+                    return Err(report!(errors::ConnectorError::MissingRequiredField {
+                        field_name: MALL_CHILD_BUY_ORDER_KEY.into(),
+                    }))
+                    .attach_printable(
+                        "the Webpay Mall payment has no store data stored to refund it",
+                    );
+                }
+                Ok(Self {
+                    commerce_code: None,
+                    buy_order: None,
+                    amount,
+                })
+            }
+        }
     }
 }
 
@@ -1358,6 +1621,55 @@ mod tests {
         );
         router_data.refund_id = Some("ref_wp1".to_string());
         router_data
+    }
+
+    /// The router data with this MCA metadata (`connector_meta_data`).
+    fn with_account<F, Req, Res>(
+        mut router_data: RouterData<F, Req, Res>,
+        metadata: serde_json::Value,
+    ) -> RouterData<F, Req, Res> {
+        router_data.connector_meta_data = Some(Secret::new(metadata));
+        router_data
+    }
+
+    const CHILD: &str = "597055555536";
+    /// `mall_child_buy_order(ATTEMPT_ID)`.
+    const CHILD_BUY_ORDER: &str = "cay_Q3bXmkf8yH2JD6x1Ns9V_1";
+
+    fn mall_account() -> serde_json::Value {
+        serde_json::json!({ "mall_child_commerce_code": CHILD })
+    }
+
+    fn mall_stored_metadata() -> serde_json::Value {
+        serde_json::json!({
+            "mall_child_commerce_code": CHILD,
+            "mall_child_buy_order": CHILD_BUY_ORDER,
+        })
+    }
+
+    fn create_body(router_data: &PaymentsAuthorizeRouterData) -> String {
+        use hyperswitch_interfaces::{api::ConnectorIntegration, configs::Connectors};
+        ConnectorIntegration::<Authorize, PaymentsAuthorizeData, PaymentsResponseData>::get_request_body(
+            crate::connectors::webpay::Webpay::new(),
+            router_data,
+            &Connectors::default(),
+        )
+        .unwrap()
+        .get_inner_value()
+        .peek()
+        .clone()
+    }
+
+    fn refund_body(
+        router_data: &RefundsRouterData<Execute>,
+    ) -> CustomResult<String, errors::ConnectorError> {
+        use hyperswitch_interfaces::{api::ConnectorIntegration, configs::Connectors};
+        ConnectorIntegration::<Execute, RefundsData, RefundsResponseData>::get_request_body(
+            crate::connectors::webpay::Webpay::new(),
+            router_data,
+            &Connectors::default(),
+        )
+        .map(|body| body.get_inner_value().peek().clone())
     }
 
     fn major(value: &str) -> StringMajorUnit {
@@ -2076,6 +2388,304 @@ mod tests {
             enums::AttemptStatus::AuthenticationPending
         );
         assert!(router_data.response.is_ok());
+    }
+
+    #[test]
+    fn the_account_config_reads_the_mall_store() {
+        let parse = |metadata: Option<serde_json::Value>| {
+            WebpayAccountConfig::try_from(&metadata.map(Secret::new))
+        };
+        let plain = WebpayAccountConfig {
+            mall_child_commerce_code: None,
+        };
+        assert_eq!(parse(None).unwrap(), plain);
+        assert_eq!(
+            parse(Some(serde_json::json!({ "mall_child_commerce_code": "" }))).unwrap(),
+            plain
+        );
+        assert_eq!(
+            parse(Some(serde_json::json!({
+                "mall_child_commerce_code": " 597055555536 ",
+                "unrelated": 1,
+            })))
+            .unwrap(),
+            WebpayAccountConfig {
+                mall_child_commerce_code: Some(CHILD.to_string()),
+            }
+        );
+        for bad in [
+            serde_json::json!({ "mall_child_commerce_code": "5970-555" }),
+            serde_json::json!({ "mall_child_commerce_code": 597055555536_u64 }),
+        ] {
+            let error = parse(Some(bad.clone())).unwrap_err();
+            assert!(
+                matches!(
+                    error.current_context(),
+                    errors::ConnectorError::InvalidConnectorConfig { .. }
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Webpay Plus Mall (T7): the account's commerce code is the mall (parent); the store
+    // (child) travels in `details` and in the refund body.
+    // ------------------------------------------------------------------
+
+    /// Observed on Transbank's integration environment (mall 597055555535, store 597055555536).
+    const MALL_COMMIT_APPROVED: &str = r#"{"vci":"TSY","details":[{"amount":1000,"status":"AUTHORIZED","authorization_code":"1213","payment_type_code":"VN","response_code":0,"installments_number":0,"commerce_code":"597055555536","buy_order":"cay_Q3bXmkf8yH2JD6x1Ns9V_1"}],"buy_order":"pay_Q3bXmkf8yH2JD6x1Ns9V_1","session_id":"pay_Q3bXmkf8yH2JD6x1Ns9V","card_detail":{"card_number":"6623"},"accounting_date":"1201","transaction_date":"2026-12-01T13:50:45.599Z"}"#;
+    const MALL_COMMIT_REJECTED: &str = r#"{"vci":"TSY","details":[{"amount":1000,"status":"FAILED","authorization_code":"000000","payment_type_code":"VN","response_code":-1,"installments_number":0,"commerce_code":"597055555536","buy_order":"cay_Q3bXmkf8yH2JD6x1Ns9V_1"}],"buy_order":"pay_Q3bXmkf8yH2JD6x1Ns9V_1","session_id":"pay_Q3bXmkf8yH2JD6x1Ns9V","card_detail":{"card_number":"0568"},"accounting_date":"1201","transaction_date":"2026-12-01T13:51:47.000Z"}"#;
+    const MALL_STATUS_INITIALIZED: &str = r#"{"details":[{"amount":1000,"status":"INITIALIZED","installments_number":0,"commerce_code":"597055555536","buy_order":"cay_Q3bXmkf8yH2JD6x1Ns9V_1"}],"buy_order":"pay_Q3bXmkf8yH2JD6x1Ns9V_1","session_id":"pay_Q3bXmkf8yH2JD6x1Ns9V","accounting_date":"1201","transaction_date":"2026-12-01T13:50:30.701Z"}"#;
+    const MALL_STATUS_PARTIALLY_NULLIFIED: &str = r#"{"vci":"TSY","details":[{"amount":1000,"status":"PARTIALLY_NULLIFIED","balance":600,"authorization_code":"1213","payment_type_code":"VN","response_code":0,"installments_number":0,"commerce_code":"597055555536","buy_order":"cay_Q3bXmkf8yH2JD6x1Ns9V_1"}],"buy_order":"pay_Q3bXmkf8yH2JD6x1Ns9V_1","session_id":"pay_Q3bXmkf8yH2JD6x1Ns9V","card_detail":{"card_number":"6623"},"accounting_date":"1201","transaction_date":"2026-12-01T13:50:45.599Z"}"#;
+    const MALL_STATUS_REVERSED: &str = r#"{"vci":"TSY","details":[{"amount":1000,"status":"REVERSED","authorization_code":"1213","payment_type_code":"VN","response_code":0,"installments_number":0,"commerce_code":"597055555536","buy_order":"cay_Q3bXmkf8yH2JD6x1Ns9V_1"}],"buy_order":"pay_Q3bXmkf8yH2JD6x1Ns9V_1","session_id":"pay_Q3bXmkf8yH2JD6x1Ns9V","card_detail":{"card_number":"6623"},"accounting_date":"1201","transaction_date":"2026-12-01T13:53:00.000Z"}"#;
+
+    fn mall_complete_router_data() -> PaymentsCompleteAuthorizeRouterData {
+        let mut router_data = with_account(
+            complete_router_data(Some(query_return(&format!("token_ws={TOKEN}")))),
+            mall_account(),
+        );
+        router_data.request.connector_meta = Some(mall_stored_metadata());
+        router_data
+    }
+
+    fn mall_sync(status: enums::AttemptStatus, body: &str) -> PaymentsSyncRouterData {
+        let mut data = with_account(sync_router_data(status), mall_account());
+        data.request.connector_meta = Some(mall_stored_metadata());
+        RouterData::try_from(ResponseRouterData {
+            response: serde_json::from_str::<WebpayTransactionResponse>(body).unwrap(),
+            data,
+            http_code: 200,
+        })
+        .unwrap()
+    }
+
+    fn transaction_metadata(
+        response: &Result<PaymentsResponseData, ErrorResponse>,
+    ) -> Option<serde_json::Value> {
+        match response {
+            Ok(PaymentsResponseData::TransactionResponse {
+                connector_metadata, ..
+            }) => connector_metadata.clone(),
+            other => panic!("expected a transaction response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_store_buy_order_is_deterministic_valid_and_distinct_from_the_mall_one() {
+        assert_eq!(mall_child_buy_order(ATTEMPT_ID), CHILD_BUY_ORDER);
+        assert_eq!(
+            mall_child_buy_order(ATTEMPT_ID),
+            mall_child_buy_order(ATTEMPT_ID)
+        );
+        assert_ne!(
+            mall_child_buy_order("pay_Q3bXmkf8yH2JD6x1Ns9V_1"),
+            mall_child_buy_order("pay_Q3bXmkf8yH2JD6x1Ns9V_2")
+        );
+        assert_eq!(mall_child_buy_order("pay_1_1"), "cpay_1_1");
+        let hashed_parent =
+            buy_order_from_attempt_id("pay_merchant_supplied_payment_reference_0001_1");
+        for parent in [
+            ATTEMPT_ID.to_string(),
+            "pay_1_1".to_string(),
+            hashed_parent,
+            "c".repeat(26),
+        ] {
+            let child = mall_child_buy_order(&parent);
+            assert!(is_valid_buy_order(&child), "{child}");
+            assert_ne!(child, parent);
+        }
+        // `c` + the parent's last 25 characters would equal the parent: hashed instead.
+        assert!(mall_child_buy_order(&"c".repeat(26)).starts_with("HS"));
+    }
+
+    #[test]
+    fn a_mall_account_creates_the_transaction_with_one_store_detail() {
+        let router_data = with_account(
+            authorize_router_data(enums::Currency::CLP, 1000),
+            mall_account(),
+        );
+        assert_eq!(
+            create_body(&router_data),
+            format!(
+                r#"{{"buy_order":"{ATTEMPT_ID}","session_id":"pay_Q3bXmkf8yH2JD6x1Ns9V","return_url":"{COMPLETE_URL}","details":[{{"amount":1000,"commerce_code":"{CHILD}","buy_order":"{CHILD_BUY_ORDER}"}}]}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn a_mall_authorize_stores_the_store_data_for_refunds_and_syncs() {
+        let response: WebpayCreateResponse =
+            serde_json::from_str(&format!(r#"{{"token":"{TOKEN}","url":"{PAGE_URL}"}}"#)).unwrap();
+        let router_data = RouterData::try_from(ResponseRouterData {
+            response,
+            data: with_account(
+                authorize_router_data(enums::Currency::CLP, 1000),
+                mall_account(),
+            ),
+            http_code: 200,
+        })
+        .unwrap();
+        assert_eq!(
+            router_data.status,
+            enums::AttemptStatus::AuthenticationPending
+        );
+        assert_eq!(
+            transaction_metadata(&router_data.response),
+            Some(mall_stored_metadata())
+        );
+    }
+
+    #[test]
+    fn a_mall_commit_is_approved_by_its_store_detail() {
+        let router_data = commit(mall_complete_router_data(), MALL_COMMIT_APPROVED);
+        assert_eq!(router_data.status, enums::AttemptStatus::Charged);
+        assert_eq!(
+            transaction_metadata(&router_data.response),
+            Some(serde_json::json!({
+                "authorization_code": "1213",
+                "payment_type_code": "VN",
+                "installments_number": 0,
+                "mall_child_commerce_code": CHILD,
+                "mall_child_buy_order": CHILD_BUY_ORDER,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_rejected_mall_commit_fails_with_its_store_detail_code() {
+        let router_data = commit(mall_complete_router_data(), MALL_COMMIT_REJECTED);
+        assert_eq!(router_data.status, enums::AttemptStatus::Failure);
+        let error = expect_failure(router_data.response);
+        assert_eq!(error.code, "-1");
+        assert_eq!(
+            error.message,
+            "Rejected: possible error in the transaction data"
+        );
+        assert_eq!(error.connector_transaction_id.as_deref(), Some(TOKEN));
+    }
+
+    #[test]
+    fn a_mall_sync_reads_the_store_detail() {
+        let pending = mall_sync(
+            enums::AttemptStatus::AuthenticationPending,
+            MALL_STATUS_INITIALIZED,
+        );
+        assert_eq!(pending.status, enums::AttemptStatus::AuthenticationPending);
+        assert_eq!(reported(&pending), vec![]);
+
+        let charged = mall_sync(
+            enums::AttemptStatus::AuthenticationPending,
+            MALL_COMMIT_APPROVED,
+        );
+        assert_eq!(charged.status, enums::AttemptStatus::Charged);
+
+        let partially = mall_sync(
+            enums::AttemptStatus::Charged,
+            MALL_STATUS_PARTIALLY_NULLIFIED,
+        );
+        assert_charged_and_ok(&partially);
+        assert_eq!(
+            reported(&partially),
+            vec![(
+                format!("nullified_{ATTEMPT_ID}_400"),
+                400,
+                enums::RefundStatus::Success,
+                false,
+                true
+            )]
+        );
+        // The store data stored at authorize survives the sync.
+        let metadata = transaction_metadata(&partially.response).unwrap();
+        assert_eq!(metadata["mall_child_commerce_code"], CHILD);
+        assert_eq!(metadata["mall_child_buy_order"], CHILD_BUY_ORDER);
+
+        let reversed = mall_sync(enums::AttemptStatus::Charged, MALL_STATUS_REVERSED);
+        assert_charged_and_ok(&reversed);
+        assert_eq!(
+            reported(&reversed),
+            vec![(
+                format!("reversed_{ATTEMPT_ID}"),
+                1000,
+                enums::RefundStatus::Success,
+                true,
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn a_mall_refund_sends_the_store_data_stored_on_the_payment() {
+        let mut router_data = with_account(
+            refund_router_data(enums::Currency::CLP, 400),
+            // The account now points at another store: the payment's own store still wins.
+            serde_json::json!({ "mall_child_commerce_code": "597055555537" }),
+        );
+        router_data.request.connector_metadata = Some(serde_json::json!({
+            "authorization_code": "1213",
+            "payment_type_code": "VN",
+            "installments_number": 0,
+            "mall_child_commerce_code": CHILD,
+            "mall_child_buy_order": CHILD_BUY_ORDER,
+        }));
+        assert_eq!(
+            refund_body(&router_data).unwrap(),
+            format!(
+                r#"{{"commerce_code":"{CHILD}","buy_order":"{CHILD_BUY_ORDER}","amount":400}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn a_mall_refund_without_the_store_data_is_refused() {
+        let router_data = with_account(
+            refund_router_data(enums::Currency::CLP, 400),
+            mall_account(),
+        );
+        let error = refund_body(&router_data).unwrap_err();
+        assert!(matches!(
+            error.current_context(),
+            errors::ConnectorError::MissingRequiredField { field_name } if field_name == "mall_child_buy_order"
+        ));
+    }
+
+    #[test]
+    fn a_non_mall_account_keeps_todays_bodies_and_metadata() {
+        // Refund: only the amount, with or without the commit's metadata stored.
+        let plain = refund_router_data(enums::Currency::CLP, 400);
+        assert_eq!(refund_body(&plain).unwrap(), r#"{"amount":400}"#);
+        let mut with_commit_metadata = refund_router_data(enums::Currency::CLP, 400);
+        with_commit_metadata.request.connector_metadata = Some(serde_json::json!({
+            "authorization_code": "1213",
+            "payment_type_code": "VN",
+            "installments_number": 0,
+        }));
+        assert_eq!(
+            refund_body(&with_commit_metadata).unwrap(),
+            r#"{"amount":400}"#
+        );
+        // Authorize stores nothing; the commit stores the same three keys as before.
+        let response: WebpayCreateResponse =
+            serde_json::from_str(&format!(r#"{{"token":"{TOKEN}","url":"{PAGE_URL}"}}"#)).unwrap();
+        let authorized = RouterData::try_from(ResponseRouterData {
+            response,
+            data: authorize_router_data(enums::Currency::CLP, 1000),
+            http_code: 200,
+        })
+        .unwrap();
+        assert_eq!(transaction_metadata(&authorized.response), None);
+        let committed = commit(
+            complete_router_data(Some(query_return(&format!("token_ws={TOKEN}")))),
+            COMMIT_APPROVED,
+        );
+        assert_eq!(
+            transaction_metadata(&committed.response),
+            Some(serde_json::json!({
+                "authorization_code": "1213",
+                "payment_type_code": "VN",
+                "installments_number": 0,
+            }))
+        );
     }
 
     // ------------------------------------------------------------------

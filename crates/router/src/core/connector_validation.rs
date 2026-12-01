@@ -655,6 +655,7 @@ impl ConnectorAuthTypeAndMetadataValidation<'_> {
             }
             api_enums::Connector::Webpay => {
                 webpay::transformers::WebpayAuthType::try_from(self.auth_type)?;
+                webpay::transformers::WebpayAccountConfig::try_from(self.connector_meta_data)?;
                 Ok(())
             }
             api_enums::Connector::Wellsfargo => {
