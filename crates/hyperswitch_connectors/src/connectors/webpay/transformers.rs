@@ -161,6 +161,8 @@ impl WebpayEnvironment {
 /// account's commerce code (`BodyKey.key1`) is then the mall (parent) code, the one Transbank
 /// authenticates in the headers. Without it the account is a plain Webpay Plus commerce.
 pub const MALL_CHILD_COMMERCE_CODE_KEY: &str = "mall_child_commerce_code";
+/// MCA metadata key: the currency the commerce code charges, `CLP` (default) or `USD`.
+pub const COMMERCE_CURRENCY_KEY: &str = "commerce_currency";
 /// Attempt metadata key: the store buy order of a Mall payment, kept with the store code so
 /// refunds and syncs never depend on the account metadata as it is later.
 pub const MALL_CHILD_BUY_ORDER_KEY: &str = "mall_child_buy_order";
@@ -170,6 +172,9 @@ pub const MALL_CHILD_BUY_ORDER_KEY: &str = "mall_child_buy_order";
 pub struct WebpayAccountConfig {
     /// Webpay Plus Mall: the store (child) commerce code.
     pub mall_child_commerce_code: Option<String>,
+    /// The currency the commerce code charges. Transbank's create has no currency field, so
+    /// a payment in any other currency would be charged as this one.
+    pub commerce_currency: enums::Currency,
 }
 
 fn metadata_string(
@@ -195,6 +200,7 @@ impl TryFrom<&Option<common_utils::pii::SecretSerdeValue>> for WebpayAccountConf
     ) -> Result<Self, Self::Error> {
         const CHILD_CONFIG: &str =
             "mall_child_commerce_code (the store commerce code, digits only)";
+        const CURRENCY_CONFIG: &str = "commerce_currency (CLP or USD)";
         let empty = serde_json::Map::new();
         let object = match metadata.as_ref().map(|metadata| metadata.peek()) {
             None | Some(serde_json::Value::Null) => &empty,
@@ -217,8 +223,23 @@ impl TryFrom<&Option<common_utils::pii::SecretSerdeValue>> for WebpayAccountConf
             }
             .into());
         }
+        let commerce_currency =
+            match metadata_string(object, COMMERCE_CURRENCY_KEY, CURRENCY_CONFIG)?
+                .map(|currency| currency.to_ascii_uppercase())
+                .as_deref()
+            {
+                None | Some("CLP") => enums::Currency::CLP,
+                Some("USD") => enums::Currency::USD,
+                Some(_) => {
+                    return Err(errors::ConnectorError::InvalidConnectorConfig {
+                        config: CURRENCY_CONFIG,
+                    }
+                    .into())
+                }
+            };
         Ok(Self {
             mall_child_commerce_code,
+            commerce_currency,
         })
     }
 }
@@ -331,6 +352,26 @@ fn validate_currency(currency: enums::Currency) -> CustomResult<(), errors::Conn
     }
 }
 
+/// The payment's currency must be the one the commerce code charges.
+fn validate_account_currency(
+    currency: enums::Currency,
+    account: &WebpayAccountConfig,
+) -> CustomResult<(), errors::ConnectorError> {
+    if currency == account.commerce_currency {
+        Ok(())
+    } else {
+        Err(errors::ConnectorError::CurrencyNotSupported {
+            message: format!(
+                "{currency} (this Webpay commerce code charges {}; a USD payment needs a USD \
+                 commerce code from Transbank and commerce_currency USD on the account)",
+                account.commerce_currency
+            ),
+            connector: WEBPAY_CONNECTOR_NAME,
+        }
+        .into())
+    }
+}
+
 fn validate_capture_method(
     capture_method: Option<enums::CaptureMethod>,
 ) -> CustomResult<(), errors::ConnectorError> {
@@ -390,6 +431,7 @@ impl TryFrom<&WebpayRouterData<&PaymentsAuthorizeRouterData>> for WebpayCreateRe
         }
         validate_currency(router_data.request.currency)?;
         let account = WebpayAccountConfig::try_from(&router_data.connector_meta_data)?;
+        validate_account_currency(router_data.request.currency, &account)?;
         validate_capture_method(router_data.request.capture_method)?;
 
         let buy_order = router_data.connector_request_reference_id.clone();
@@ -1872,7 +1914,11 @@ mod tests {
             (enums::Currency::CLP, 1000, "1000"),
             (enums::Currency::USD, 1050, "10.5"),
         ] {
-            let router_data = authorize_router_data(currency, minor_amount);
+            // Each currency on an account that charges it (a USD payment needs a USD code).
+            let router_data = with_account(
+                authorize_router_data(currency, minor_amount),
+                serde_json::json!({ "commerce_currency": currency.to_string() }),
+            );
             let body = ConnectorIntegration::<
                 Authorize,
                 PaymentsAuthorizeData,
@@ -1894,7 +1940,10 @@ mod tests {
 
     #[test]
     fn create_request_sends_usd_with_its_decimals() {
-        let router_data = authorize_router_data(enums::Currency::USD, 1050);
+        let router_data = with_account(
+            authorize_router_data(enums::Currency::USD, 1050),
+            serde_json::json!({ "commerce_currency": "USD" }),
+        );
         let request =
             WebpayCreateRequest::try_from(&WebpayRouterData::from((major("10.50"), &router_data)))
                 .unwrap();
@@ -2390,32 +2439,126 @@ mod tests {
         assert!(router_data.response.is_ok());
     }
 
+    // ------------------------------------------------------------------
+    // Commerce currency (T8): Transbank's create has no currency field, the commerce code's
+    // currency decides, so a payment in another currency is refused before any call.
+    // ------------------------------------------------------------------
+
+    fn connectors_with_hosts() -> hyperswitch_interfaces::configs::Connectors {
+        let mut connectors = hyperswitch_interfaces::configs::Connectors::default();
+        connectors.webpay.base_url = "https://webpay3g.transbank.cl".to_string();
+        connectors.webpay.secondary_base_url = "https://webpay3gint.transbank.cl".to_string();
+        connectors
+    }
+
+    fn assert_currency_refused(
+        error: &error_stack::Report<errors::ConnectorError>,
+        currency: &str,
+        account: &str,
+    ) {
+        match error.current_context() {
+            errors::ConnectorError::CurrencyNotSupported { message, connector } => {
+                assert!(message.contains(currency), "{message}");
+                assert!(message.contains(account), "{message}");
+                assert_eq!(*connector, "Webpay");
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
     #[test]
-    fn the_account_config_reads_the_mall_store() {
+    fn a_usd_payment_on_a_default_clp_account_is_refused_before_any_request() {
+        use hyperswitch_interfaces::api::ConnectorIntegration;
+
+        let router_data = authorize_router_data(enums::Currency::USD, 1050);
+        let error =
+            WebpayCreateRequest::try_from(&WebpayRouterData::from((major("10.50"), &router_data)))
+                .unwrap_err();
+        assert_currency_refused(&error, "USD", "CLP");
+        // No request is built, so nothing reaches Transbank.
+        let error = ConnectorIntegration::<Authorize, PaymentsAuthorizeData, PaymentsResponseData>::build_request(
+            crate::connectors::webpay::Webpay::new(),
+            &router_data,
+            &connectors_with_hosts(),
+        )
+        .unwrap_err();
+        assert_currency_refused(&error, "USD", "CLP");
+    }
+
+    #[test]
+    fn a_clp_payment_on_a_usd_account_is_refused() {
+        let router_data = with_account(
+            authorize_router_data(enums::Currency::CLP, 1000),
+            serde_json::json!({ "commerce_currency": "USD" }),
+        );
+        let error =
+            WebpayCreateRequest::try_from(&WebpayRouterData::from((major("1000"), &router_data)))
+                .unwrap_err();
+        assert_currency_refused(&error, "CLP", "USD");
+    }
+
+    #[test]
+    fn a_usd_account_sends_usd_with_cents_and_clp_accounts_send_integers() {
+        let usd = with_account(
+            authorize_router_data(enums::Currency::USD, 1050),
+            serde_json::json!({ "commerce_currency": "usd" }),
+        );
+        assert_eq!(
+            create_body(&usd),
+            format!(
+                r#"{{"buy_order":"{ATTEMPT_ID}","session_id":"pay_Q3bXmkf8yH2JD6x1Ns9V","amount":10.5,"return_url":"{COMPLETE_URL}"}}"#
+            )
+        );
+        let default_clp = authorize_router_data(enums::Currency::CLP, 1000);
+        let declared_clp = with_account(
+            authorize_router_data(enums::Currency::CLP, 1000),
+            serde_json::json!({ "commerce_currency": "CLP" }),
+        );
+        let expected = format!(
+            r#"{{"buy_order":"{ATTEMPT_ID}","session_id":"pay_Q3bXmkf8yH2JD6x1Ns9V","amount":1000,"return_url":"{COMPLETE_URL}"}}"#
+        );
+        assert_eq!(create_body(&default_clp), expected);
+        assert_eq!(create_body(&declared_clp), expected);
+    }
+
+    #[test]
+    fn the_account_config_reads_the_mall_store_and_the_currency() {
         let parse = |metadata: Option<serde_json::Value>| {
             WebpayAccountConfig::try_from(&metadata.map(Secret::new))
         };
-        let plain = WebpayAccountConfig {
-            mall_child_commerce_code: None,
-        };
-        assert_eq!(parse(None).unwrap(), plain);
         assert_eq!(
-            parse(Some(serde_json::json!({ "mall_child_commerce_code": "" }))).unwrap(),
-            plain
+            parse(None).unwrap(),
+            WebpayAccountConfig {
+                mall_child_commerce_code: None,
+                commerce_currency: enums::Currency::CLP,
+            }
         );
         assert_eq!(
             parse(Some(serde_json::json!({
                 "mall_child_commerce_code": " 597055555536 ",
+                "commerce_currency": "usd",
                 "unrelated": 1,
             })))
             .unwrap(),
             WebpayAccountConfig {
                 mall_child_commerce_code: Some(CHILD.to_string()),
+                commerce_currency: enums::Currency::USD,
+            }
+        );
+        assert_eq!(
+            parse(Some(
+                serde_json::json!({ "mall_child_commerce_code": "", "commerce_currency": "" })
+            ))
+            .unwrap(),
+            WebpayAccountConfig {
+                mall_child_commerce_code: None,
+                commerce_currency: enums::Currency::CLP,
             }
         );
         for bad in [
+            serde_json::json!({ "commerce_currency": "EUR" }),
+            serde_json::json!({ "commerce_currency": 1 }),
             serde_json::json!({ "mall_child_commerce_code": "5970-555" }),
-            serde_json::json!({ "mall_child_commerce_code": 597055555536_u64 }),
         ] {
             let error = parse(Some(bad.clone())).unwrap_err();
             assert!(
@@ -2426,6 +2569,18 @@ mod tests {
                 "{bad}"
             );
         }
+        // A misconfigured account refuses payments before any call.
+        let router_data = with_account(
+            authorize_router_data(enums::Currency::CLP, 1000),
+            serde_json::json!({ "commerce_currency": "EUR" }),
+        );
+        let error =
+            WebpayCreateRequest::try_from(&WebpayRouterData::from((major("1000"), &router_data)))
+                .unwrap_err();
+        assert!(matches!(
+            error.current_context(),
+            errors::ConnectorError::InvalidConnectorConfig { .. }
+        ));
     }
 
     // ------------------------------------------------------------------

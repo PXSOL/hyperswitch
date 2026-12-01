@@ -188,6 +188,8 @@ pub struct ConfigMetadata {
     pub klarna_region: Option<InputData>,
     /// Webpay Plus Mall: the store (child) commerce code.
     pub mall_child_commerce_code: Option<InputData>,
+    /// Webpay: the currency the commerce code charges (CLP or USD).
+    pub commerce_currency: Option<InputData>,
     pub region: Option<InputData>,
     pub pricing_type: Option<InputData>,
     pub source_balance_account: Option<InputData>,
