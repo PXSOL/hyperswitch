@@ -11616,6 +11616,17 @@ where
                         payment_data.get_payment_attempt().connector.as_deref(),
                         payment_data.get_payment_attempt().get_connector_payment_id(),
                     )
+                    // An unpaid Mercado Pago Checkout Pro preference stays payable on Mercado
+                    // Pago's hosted page until it expires there, so cancelling it only in
+                    // Hyperswitch would let the buyer pay a cancelled payment. The connector's
+                    // void expires the preference (and keeps the payment waiting if Mercado
+                    // Pago refuses).
+                    || is_mercadopago_checkout_pro_awaiting_customer(
+                        payment_data.get_payment_intent().status,
+                        payment_data.get_payment_attempt().connector.as_deref(),
+                        payment_data.get_payment_attempt().get_connector_payment_id(),
+                        payment_data.get_payment_attempt().connector_metadata.as_ref(),
+                    )
                 }
                 "PreAuthorizeVoid" => matches!(
                     payment_data.get_payment_intent().status,
@@ -11698,11 +11709,52 @@ pub(crate) fn is_mercadopago_order(
     connector: Option<&str>,
     connector_transaction_id: Option<&str>,
 ) -> bool {
+    is_mercadopago(connector)
+        && connector_transaction_id
+            .is_some_and(hyperswitch_connectors::connectors::mercadopago::orders::is_order_id)
+}
+
+/// Whether a payment is an unpaid Mercado Pago Checkout Pro preference still waiting for the
+/// buyer.
+#[cfg(feature = "v1")]
+fn is_mercadopago_checkout_pro_awaiting_customer(
+    intent_status: storage_enums::IntentStatus,
+    connector: Option<&str>,
+    connector_transaction_id: Option<&str>,
+    connector_metadata: Option<&serde_json::Value>,
+) -> bool {
+    intent_status == storage_enums::IntentStatus::RequiresCustomerAction
+        && is_unpaid_mercadopago_checkout_pro(
+            connector,
+            connector_transaction_id,
+            connector_metadata,
+        )
+}
+
+/// Whether an attempt is a Mercado Pago Checkout Pro preference the buyer has not paid yet:
+/// it has no Mercado Pago payment id, and it stores the preference it was sent to. Checkout Pro
+/// shares its payment method type with the SDK, QR and Point charges, so the stored preference
+/// is what tells it apart. Once the buyer pays, the attempt gets the payment id and is no
+/// longer one. Shared by the cancel gate above and by the handling of a refused void in
+/// `payment_response`, so both always agree.
+#[cfg(feature = "v1")]
+pub(crate) fn is_unpaid_mercadopago_checkout_pro(
+    connector: Option<&str>,
+    connector_transaction_id: Option<&str>,
+    connector_metadata: Option<&serde_json::Value>,
+) -> bool {
+    use hyperswitch_connectors::connectors::mercadopago::transformers::checkout_pro_preference_id;
+
+    is_mercadopago(connector)
+        && connector_transaction_id.is_none()
+        && checkout_pro_preference_id(connector_metadata).is_some()
+}
+
+#[cfg(feature = "v1")]
+fn is_mercadopago(connector: Option<&str>) -> bool {
     connector
         .and_then(|connector| common_enums::connector_enums::Connector::from_str(connector).ok())
         == Some(common_enums::connector_enums::Connector::Mercadopago)
-        && connector_transaction_id
-            .is_some_and(hyperswitch_connectors::connectors::mercadopago::orders::is_order_id)
 }
 
 pub fn is_operation_confirm<Op: Debug>(operation: &Op) -> bool {
@@ -18736,13 +18788,18 @@ impl PaymentIntentStateMetadataExt {
 
 #[cfg(all(test, feature = "v1"))]
 mod mercadopago_order_cancel_tests {
+    use serde_json::json;
+
     use super::{
-        is_mercadopago_order, is_mercadopago_order_awaiting_customer, storage_enums::IntentStatus,
+        is_mercadopago_checkout_pro_awaiting_customer, is_mercadopago_order,
+        is_mercadopago_order_awaiting_customer, storage_enums::IntentStatus,
     };
 
     /// Order ids as Mercado Pago issues them, in production and in sandbox.
     const ORDER_ID: &str = "ORD01M78BV8NT22CDEKFAZM2AMMER";
     const SANDBOX_ORDER_ID: &str = "ORDTST01M77XTDMRFPKZ9P21B7AY0FXT";
+    /// A Checkout Pro preference id: `{collector_id}-{uuid}`.
+    const PREFERENCE_ID: &str = "1963547549-6b18effb-eeba-4daa-9c57-6c916c8f1775";
 
     fn waiting(connector: Option<&str>, connector_transaction_id: Option<&str>) -> bool {
         is_mercadopago_order_awaiting_customer(
@@ -18750,6 +18807,26 @@ mod mercadopago_order_cancel_tests {
             connector,
             connector_transaction_id,
         )
+    }
+
+    /// What a Checkout Pro attempt stores once its preference is created.
+    fn checkout_pro_metadata() -> serde_json::Value {
+        json!({ "preference_id": PREFERENCE_ID })
+    }
+
+    /// The cancel gate of a payment waiting for the customer, for both Mercado Pago rules.
+    fn cancel_calls_the_connector(
+        connector: Option<&str>,
+        connector_transaction_id: Option<&str>,
+        connector_metadata: Option<&serde_json::Value>,
+    ) -> bool {
+        waiting(connector, connector_transaction_id)
+            || is_mercadopago_checkout_pro_awaiting_customer(
+                IntentStatus::RequiresCustomerAction,
+                connector,
+                connector_transaction_id,
+                connector_metadata,
+            )
     }
 
     #[test]
@@ -18780,9 +18857,62 @@ mod mercadopago_order_cancel_tests {
     }
 
     #[test]
-    fn a_mercado_pago_attempt_without_a_connector_transaction_id_keeps_the_local_cancel() {
-        // Checkout Pro before the buyer pays.
-        assert!(!waiting(Some("mercadopago"), None));
+    fn a_mercado_pago_attempt_without_a_payment_id_nor_a_preference_keeps_the_local_cancel() {
+        // No Mercado Pago id and nothing stored that Mercado Pago could still take a payment on.
+        assert!(!cancel_calls_the_connector(Some("mercadopago"), None, None));
+        assert!(!cancel_calls_the_connector(
+            Some("mercadopago"),
+            None,
+            Some(&json!({ "mp_order_type": "point" }))
+        ));
+    }
+
+    #[test]
+    fn an_unpaid_checkout_pro_preference_is_expired_at_mercado_pago() {
+        // Checkout Pro before the buyer pays: no payment id yet, only the stored preference.
+        assert!(cancel_calls_the_connector(
+            Some("mercadopago"),
+            None,
+            Some(&checkout_pro_metadata())
+        ));
+    }
+
+    #[test]
+    fn a_paid_checkout_pro_attempt_is_left_to_the_previous_rules() {
+        // Paid or in process: the attempt has the payment id, so the new rule does not apply.
+        assert!(!cancel_calls_the_connector(
+            Some("mercadopago"),
+            Some("150211668619"),
+            Some(&checkout_pro_metadata())
+        ));
+        // Only a payment waiting for the customer: every other status is decided as before.
+        for status in [
+            IntentStatus::RequiresCapture,
+            IntentStatus::Processing,
+            IntentStatus::Succeeded,
+            IntentStatus::Failed,
+            IntentStatus::Cancelled,
+        ] {
+            assert!(
+                !is_mercadopago_checkout_pro_awaiting_customer(
+                    status,
+                    Some("mercadopago"),
+                    None,
+                    Some(&checkout_pro_metadata())
+                ),
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn another_connector_with_a_stored_preference_keeps_the_local_cancel() {
+        for connector in [Some("stripe"), Some("wompi"), Some(""), None] {
+            assert!(
+                !cancel_calls_the_connector(connector, None, Some(&checkout_pro_metadata())),
+                "{connector:?}"
+            );
+        }
     }
 
     #[test]

@@ -800,7 +800,39 @@ impl ConnectorIntegration<Capture, PaymentsCaptureData, PaymentsResponseData> fo
 
 // ============================================================================
 // Void Flow - PUT /v1/payments/{id} with status=cancelled
+//
+// An order (`ORD...`) is cancelled with `POST /v1/orders/{id}/cancel`, and an unpaid Checkout
+// Pro attempt (whose transaction id is its preference, see `ConnectorTransactionId` below)
+// with `PUT /checkout/preferences/{id}`, which expires the preference.
 // ============================================================================
+
+/// Whether a cancel expires an unpaid Checkout Pro preference instead of voiding a payment or
+/// cancelling an order.
+fn is_checkout_pro_void(req: &PaymentsCancelRouterData) -> bool {
+    mercadopago::is_checkout_pro_preference_void(
+        &req.request.connector_transaction_id,
+        req.request.connector_meta.as_ref(),
+    )
+}
+
+impl api::ConnectorTransactionId for Mercadopago {
+    /// The payment or order id once the attempt has one, exactly as for any connector. An
+    /// unpaid Checkout Pro attempt has none yet, so the preference it stores stands in for it:
+    /// without it core cannot build the cancel that expires the preference.
+    #[cfg(feature = "v1")]
+    fn connector_transaction_id(
+        &self,
+        payment_attempt: &hyperswitch_domain_models::payments::payment_attempt::PaymentAttempt,
+    ) -> Result<
+        Option<String>,
+        hyperswitch_domain_models::errors::api_error_response::ApiErrorResponse,
+    > {
+        Ok(mercadopago::connector_transaction_id_or_preference(
+            payment_attempt.get_connector_payment_id(),
+            payment_attempt.connector_metadata.as_ref(),
+        ))
+    }
+}
 
 impl ConnectorIntegration<Void, PaymentsCancelData, PaymentsResponseData> for Mercadopago {
     fn get_headers(
@@ -812,9 +844,12 @@ impl ConnectorIntegration<Void, PaymentsCancelData, PaymentsResponseData> for Me
         let mut headers = self.build_headers(req, connectors)?;
         // Every cancel of an order is a new request: with a fixed key a retry would be answered
         // with the stored result of the earlier one (the refusal of an order that was on the
-        // terminal) instead of reaching Mercado Pago again. The void of a card payment keeps
-        // its fixed key.
-        let idempotency_key = if orders::is_order_id(&req.request.connector_transaction_id) {
+        // terminal) instead of reaching Mercado Pago again. The expiry of a Checkout Pro
+        // preference too: its body carries the time it is sent. The void of a card payment
+        // keeps its fixed key.
+        let idempotency_key = if orders::is_order_id(&req.request.connector_transaction_id)
+            || is_checkout_pro_void(req)
+        {
             common_utils::generate_uuid_v4().to_string()
         } else {
             format!("{}_void", req.connector_request_reference_id)
@@ -838,6 +873,13 @@ impl ConnectorIntegration<Void, PaymentsCancelData, PaymentsResponseData> for Me
         req: &PaymentsCancelRouterData,
         connectors: &Connectors,
     ) -> CustomResult<String, errors::ConnectorError> {
+        if is_checkout_pro_void(req) {
+            return Ok(format!(
+                "{}/checkout/preferences/{}",
+                self.base_url(connectors),
+                req.request.connector_transaction_id
+            ));
+        }
         Ok(format!(
             "{}{}",
             self.base_url(connectors),
@@ -847,9 +889,15 @@ impl ConnectorIntegration<Void, PaymentsCancelData, PaymentsResponseData> for Me
 
     fn get_request_body(
         &self,
-        _req: &PaymentsCancelRouterData,
+        req: &PaymentsCancelRouterData,
         _connectors: &Connectors,
     ) -> CustomResult<RequestContent, errors::ConnectorError> {
+        if is_checkout_pro_void(req) {
+            let connector_req = mercadopago::MercadopagoPreferenceExpireRequest::at(
+                common_utils::date_time::now(),
+            )?;
+            return Ok(RequestContent::Json(Box::new(connector_req)));
+        }
         let connector_req = mercadopago::MercadopagoCancelRequest::default();
         Ok(RequestContent::Json(Box::new(connector_req)))
     }
@@ -907,6 +955,24 @@ impl ConnectorIntegration<Void, PaymentsCancelData, PaymentsResponseData> for Me
             utils::keep_stored_metadata(&mut router_data, data.request.connector_meta.as_ref());
             return Ok(router_data);
         }
+        if is_checkout_pro_void(data) {
+            let response: mercadopago::MercadopagoPreferenceExpireResponse = res
+                .response
+                .parse_struct("MercadopagoPreferenceExpireResponse")
+                .change_context(errors::ConnectorError::ResponseDeserializationFailed)?;
+            event_builder.map(|i| i.set_response_body(&response));
+            router_env::logger::info!(connector_response=?response);
+            let mut router_data = mercadopago::preference_expire_response(
+                ResponseRouterData {
+                    response,
+                    data: data.clone(),
+                    http_code: res.status_code,
+                },
+                common_utils::date_time::now().assume_utc(),
+            );
+            utils::keep_stored_metadata(&mut router_data, data.request.connector_meta.as_ref());
+            return Ok(router_data);
+        }
         let response: mercadopago::MercadopagoPaymentsResponse = res
             .response
             .parse_struct("MercadopagoPaymentsResponse")
@@ -930,7 +996,9 @@ impl ConnectorIntegration<Void, PaymentsCancelData, PaymentsResponseData> for Me
         // An order Mercado Pago refuses to cancel is still alive and can be paid: the attempt
         // keeps waiting instead of taking the failure core gives a refused void (an order it
         // does not have is voided). A body that does not parse is reported by
-        // `build_error_response` below.
+        // `build_error_response` below. A refused expiry of a Checkout Pro preference comes in
+        // the Payments API shape and gets no status here: core keeps an unpaid Checkout Pro
+        // attempt waiting on its own.
         let attempt_status = res
             .response
             .parse_struct::<mercadopago::MercadopagoErrorResponse>("MercadopagoErrorResponse")
@@ -3412,5 +3480,261 @@ mod tests {
         assert_eq!(body["binary_mode"], true);
         assert!(body.get("three_d_secure_mode").is_none(), "{body}");
         assert_eq!((url, body), wire_for(enums::AuthenticationType::NoThreeDs));
+    }
+
+    // ------------------------------------------------------------------------
+    // Checkout Pro: the cancel of a preference the buyer has not paid expires it.
+    // ------------------------------------------------------------------------
+
+    /// A Checkout Pro preference id as Mercado Pago issues them: `{collector_id}-{uuid}`.
+    const PREFERENCE_ID: &str = "1963547549-6b18effb-eeba-4daa-9c57-6c916c8f1775";
+
+    /// What a Checkout Pro attempt stores once Authorize creates its preference.
+    fn checkout_pro_metadata() -> serde_json::Value {
+        json!({ "preference_id": PREFERENCE_ID })
+    }
+
+    /// The cancel of an unpaid Checkout Pro attempt waiting for the buyer: core hands the
+    /// connector the stored preference as the transaction id (`ConnectorTransactionId`).
+    fn checkout_pro_void_router_data() -> PaymentsCancelRouterData {
+        let request = PaymentsCancelData {
+            connector_transaction_id: PREFERENCE_ID.to_string(),
+            connector_meta: Some(checkout_pro_metadata()),
+            ..Default::default()
+        };
+        let mut router_data =
+            mercadopago::test_support::router_data(request, None, PaymentAddress::default());
+        router_data.status = enums::AttemptStatus::AuthenticationPending;
+        router_data.payment_method = enums::PaymentMethod::Wallet;
+        router_data
+    }
+
+    fn void_request(router_data: &PaymentsCancelRouterData) -> Request {
+        ConnectorIntegration::<Void, PaymentsCancelData, PaymentsResponseData>::build_request(
+            Mercadopago::new(),
+            router_data,
+            &Connectors::default(),
+        )
+        .expect("the cancel builds")
+        .expect("there is a request")
+    }
+
+    fn request_body(request: &Request) -> serde_json::Value {
+        let body = request.body.as_ref().expect("the request has a body");
+        serde_json::from_str(body.get_inner_value().peek()).expect("a JSON body")
+    }
+
+    #[test]
+    fn the_transaction_id_is_the_payment_id_else_the_unpaid_preference() {
+        // A payment or order id always wins, exactly as before.
+        assert_eq!(
+            mercadopago::connector_transaction_id_or_preference(
+                Some("150211668619"),
+                Some(&checkout_pro_metadata())
+            )
+            .as_deref(),
+            Some("150211668619")
+        );
+        assert_eq!(
+            mercadopago::connector_transaction_id_or_preference(Some(POINT_ORDER_ID), None)
+                .as_deref(),
+            Some(POINT_ORDER_ID)
+        );
+        // Checkout Pro before the buyer pays: the stored preference.
+        assert_eq!(
+            mercadopago::connector_transaction_id_or_preference(
+                None,
+                Some(&checkout_pro_metadata())
+            )
+            .as_deref(),
+            Some(PREFERENCE_ID)
+        );
+        // Nothing to send otherwise: core keeps refusing with `ResourceIdNotFound`.
+        for metadata in [
+            None,
+            Some(json!({ "mp_order_type": "point" })),
+            Some(json!({ "preference_id": "" })),
+        ] {
+            assert_eq!(
+                mercadopago::connector_transaction_id_or_preference(None, metadata.as_ref()),
+                None,
+                "{metadata:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn checkout_pro_cancel_expires_the_preference() {
+        let router_data = checkout_pro_void_router_data();
+        let before = common_utils::date_time::now().assume_utc();
+        let request = void_request(&router_data);
+        let after = common_utils::date_time::now().assume_utc();
+
+        assert_eq!(request.method, Method::Put);
+        assert!(
+            request
+                .url
+                .ends_with(&format!("/checkout/preferences/{PREFERENCE_ID}")),
+            "{}",
+            request.url
+        );
+        let body = request_body(&request);
+        assert_eq!(body["expires"], true, "{body}");
+        // Written as verified in the sandbox (`2026-12-01T19:53:38.000-00:00`), and both in
+        // the past: the window ends one minute before the cancel and starts a minute earlier.
+        let date = |key: &str| {
+            let text = body[key].as_str().expect("a date");
+            assert_eq!(text.len(), 29, "{text}");
+            assert!(text.ends_with("-00:00"), "{text}");
+            time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+                .expect("an RFC 3339 date")
+        };
+        let expiration_date_to = date("expiration_date_to");
+        assert!(
+            expiration_date_to <= after - time::Duration::minutes(1),
+            "{expiration_date_to}"
+        );
+        assert!(
+            expiration_date_to
+                > before - time::Duration::minutes(1) - time::Duration::milliseconds(1),
+            "{expiration_date_to}"
+        );
+        assert_eq!(
+            date("expiration_date_from"),
+            expiration_date_to - time::Duration::minutes(1)
+        );
+
+        // Same headers as any cancel, with a key of its own each time (the body carries the
+        // time it is sent), and never the Point terminal header.
+        let headers = void_headers(&router_data);
+        assert_eq!(
+            headers
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Content-Type", "Authorization", "X-Idempotency-Key"]
+        );
+        let key = void_idempotency_key(&router_data);
+        assert_ne!(key, "pxs_mp_1_void");
+        assert_ne!(key, void_idempotency_key(&router_data));
+    }
+
+    #[test]
+    fn expired_preference_voids_the_attempt_and_keeps_the_preference() {
+        let router_data = checkout_pro_void_router_data();
+        // The answer verified in the sandbox (the whole preference), trimmed; with the offset
+        // the request was sent with, and with a seller's own offset.
+        for (expiration_date_from, expiration_date_to) in [
+            (
+                "2026-11-30T19:52:38.000-00:00",
+                "2026-11-30T19:53:38.000-00:00",
+            ),
+            (
+                "2026-11-30T16:52:38.000-03:00",
+                "2026-11-30T16:53:38.000-03:00",
+            ),
+        ] {
+            let voided = void_response(
+                &router_data,
+                200,
+                json!({
+                    "id": PREFERENCE_ID,
+                    "init_point": format!(
+                        "https://www.mercadopago.com.ar/checkout/v1/redirect?pref_id={PREFERENCE_ID}"
+                    ),
+                    "external_reference": "pxs_mp_1",
+                    "expires": true,
+                    "expiration_date_from": expiration_date_from,
+                    "expiration_date_to": expiration_date_to
+                }),
+            );
+            assert_eq!(voided.status, enums::AttemptStatus::Voided);
+            match voided.response {
+                Ok(PaymentsResponseData::TransactionResponse {
+                    resource_id,
+                    connector_metadata,
+                    connector_response_reference_id,
+                    ..
+                }) => {
+                    // No payment exists: the attempt keeps no Mercado Pago id.
+                    assert!(
+                        matches!(resource_id, ResponseId::NoResponseId),
+                        "{resource_id:?}"
+                    );
+                    assert_eq!(connector_metadata, Some(checkout_pro_metadata()));
+                    assert_eq!(connector_response_reference_id.as_deref(), Some("pxs_mp_1"));
+                }
+                other => panic!("expected a transaction response, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn preference_still_payable_after_the_cancel_keeps_the_attempt_waiting() {
+        let router_data = checkout_pro_void_router_data();
+        for body in [
+            json!({"id": PREFERENCE_ID, "expires": false}),
+            json!({
+                "id": PREFERENCE_ID, "expires": true,
+                "expiration_date_to": "2099-01-01T00:00:00.000-03:00"
+            }),
+            json!({"id": PREFERENCE_ID, "expires": true}),
+            json!({
+                "id": PREFERENCE_ID, "expires": true,
+                "expiration_date_to": "not a date"
+            }),
+        ] {
+            let answered = void_response(&router_data, 200, body.clone());
+            // The status it had; the error carries none, so core keeps it waiting.
+            assert_eq!(
+                answered.status,
+                enums::AttemptStatus::AuthenticationPending,
+                "{body}"
+            );
+            let error = failure(&answered);
+            assert_eq!(error.code, "checkout_pro_preference_not_expired", "{body}");
+            assert_eq!(error.attempt_status, None, "{body}");
+            assert_eq!(error.connector_transaction_id, None, "{body}");
+            assert_eq!(error.status_code, 200);
+        }
+    }
+
+    #[test]
+    fn refused_preference_expiry_leaves_the_status_to_core() {
+        // A documented refusal of `PUT /checkout/preferences/{id}`: the Payments API shape,
+        // so the connector returns no status and core keeps the attempt waiting.
+        let error = void_error(connector_response(
+            400,
+            json!({
+                "message": "preference_id not found.",
+                "error": "invalid_id",
+                "status": 400,
+                "cause": []
+            }),
+        ));
+        assert_eq!(error.attempt_status, None);
+        assert_eq!(error.status_code, 400);
+        assert_eq!(error.code, "invalid_id");
+    }
+
+    #[test]
+    fn paid_checkout_pro_attempt_is_voided_as_a_card_payment() {
+        // Once the buyer paid, the attempt has the payment id: its cancel is the usual void.
+        let request = PaymentsCancelData {
+            connector_transaction_id: "150211668619".to_string(),
+            connector_meta: Some(checkout_pro_metadata()),
+            ..Default::default()
+        };
+        let router_data =
+            mercadopago::test_support::router_data(request, None, PaymentAddress::default());
+        let request = void_request(&router_data);
+        assert_eq!(request.method, Method::Put);
+        assert!(
+            request.url.ends_with("/v1/payments/150211668619"),
+            "{}",
+            request.url
+        );
+        assert_eq!(request_body(&request), json!({"status": "cancelled"}));
+        assert_eq!(void_idempotency_key(&router_data), "pxs_mp_1_void");
     }
 }

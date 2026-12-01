@@ -9270,7 +9270,6 @@ default_imp_for_connector_request_id!(
     connectors::Zift,
     connectors::Zen,
     connectors::Zsl,
-    connectors::Mercadopago,
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
