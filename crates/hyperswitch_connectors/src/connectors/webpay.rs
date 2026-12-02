@@ -345,10 +345,10 @@ impl ConnectorIntegration<Authorize, PaymentsAuthorizeData, PaymentsResponseData
 
 // ============================================================================
 // CompleteAuthorize: the buyer is back at the complete-authorize URL. A return with only
-// `token_ws` commits (PUT /transactions/{token}); any other return, and any return to an attempt
-// whose commit had no known result, only reads the status (GET), so it is never committed.
-// Nothing here fails an attempt Transbank may have charged: an error or a body without an
-// outcome leaves it pending for a status read.
+// `token_ws` commits (PUT /transactions/{token}); any other return only reads the status (GET), so
+// it is never committed, and a payment cancelled in Hyperswitch is refused. Nothing here fails an
+// attempt Transbank may have charged: an error or an answer that does not settle it leaves it
+// pending for a status read.
 // ============================================================================
 
 impl ConnectorIntegration<CompleteAuthorize, CompleteAuthorizeData, PaymentsResponseData>
