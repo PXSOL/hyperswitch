@@ -874,6 +874,40 @@ impl TransactionOutcome {
     }
 }
 
+/// The body says neither that the buyer was charged nor that the charge was rejected: no
+/// (recognizable) status and no rejection code, or an approved status without its code.
+fn has_no_outcome(response: &WebpayTransaction) -> bool {
+    match response.status {
+        WebpayTransactionStatus::Unknown => response
+            .response_code
+            .is_none_or(|code| code == APPROVED_RESPONSE_CODE),
+        WebpayTransactionStatus::Authorized | WebpayTransactionStatus::Captured => {
+            response.response_code.is_none()
+        }
+        WebpayTransactionStatus::Initialized
+        | WebpayTransactionStatus::Reversed
+        | WebpayTransactionStatus::Failed
+        | WebpayTransactionStatus::Nullified
+        | WebpayTransactionStatus::PartiallyNullified => false,
+    }
+}
+
+/// Whether a status read denies a charge Hyperswitch holds: anything but an approved
+/// authorization, its capture, or one of its refunds.
+fn contradicts_charge(response: &WebpayTransaction) -> bool {
+    match response.status {
+        WebpayTransactionStatus::Authorized | WebpayTransactionStatus::Captured => {
+            response.response_code != Some(APPROVED_RESPONSE_CODE)
+        }
+        WebpayTransactionStatus::Reversed
+        | WebpayTransactionStatus::Nullified
+        | WebpayTransactionStatus::PartiallyNullified => false,
+        WebpayTransactionStatus::Initialized
+        | WebpayTransactionStatus::Failed
+        | WebpayTransactionStatus::Unknown => true,
+    }
+}
+
 fn is_charged(status: enums::AttemptStatus) -> bool {
     matches!(
         status,
@@ -883,8 +917,10 @@ fn is_charged(status: enums::AttemptStatus) -> bool {
 
 /// The attempt status a transaction body means.
 ///
-/// A commit is approved only when `response_code` is 0 and `status` is `AUTHORIZED`; anything
-/// else fails. A status read also knows the attempt status: a payment Hyperswitch already
+/// A commit is approved only when `response_code` is 0 and `status` is `AUTHORIZED`; any other
+/// outcome fails, and a body without an outcome (see `has_no_outcome`) leaves the attempt
+/// pending for a status read to resolve: Transbank may have charged, and a failed attempt is
+/// never read again. A status read also knows the attempt status: a payment Hyperswitch already
 /// charged stays charged whatever Transbank reports (a reversal or nullification is one of its
 /// refunds, which Hyperswitch tracks on their own).
 fn transaction_outcome(
@@ -896,6 +932,9 @@ fn transaction_outcome(
     match (source, response.status) {
         (WebpayResponseSource::Commit, WebpayTransactionStatus::Authorized) if approved => {
             TransactionOutcome::status(enums::AttemptStatus::Charged)
+        }
+        (WebpayResponseSource::Commit, _) if has_no_outcome(response) => {
+            TransactionOutcome::status(enums::AttemptStatus::Pending)
         }
         (WebpayResponseSource::Commit, _) => TransactionOutcome::failure(response),
         // A status read never downgrades a payment Hyperswitch already charged: reversals and
@@ -914,6 +953,9 @@ fn transaction_outcome(
         (WebpayResponseSource::Status, WebpayTransactionStatus::Unknown) => {
             TransactionOutcome::status(current_status)
         }
+        (WebpayResponseSource::Status, _) if has_no_outcome(response) => {
+            TransactionOutcome::status(current_status)
+        }
         (WebpayResponseSource::Status, _) => TransactionOutcome::failure(response),
     }
 }
@@ -928,6 +970,17 @@ fn transaction_router_response(
     enums::AttemptStatus,
     Result<PaymentsResponseData, ErrorResponse>,
 ) {
+    if source == WebpayResponseSource::Status
+        && is_charged(current_status)
+        && contradicts_charge(response)
+    {
+        router_env::logger::warn!(
+            webpay_status = ?response.status,
+            response_code = ?response.response_code,
+            buy_order = ?response.buy_order,
+            "webpay: a status read denies a payment held as charged; it stays charged"
+        );
+    }
     let outcome = transaction_outcome(response, source, current_status);
     let reference = response.buy_order.clone();
     match outcome.error {
@@ -949,24 +1002,35 @@ fn transaction_router_response(
         ),
         None => {
             let connector_metadata = (outcome.status == enums::AttemptStatus::Charged).then(|| {
-                let mut metadata = serde_json::json!({
-                    "authorization_code": response.authorization_code,
-                    "payment_type_code": response.payment_type_code,
-                    "installments_number": response.installments_number,
-                });
-                if let (Some((commerce_code, buy_order)), Some(object)) =
-                    (response.mall_store.as_ref(), metadata.as_object_mut())
-                {
-                    object.insert(
-                        MALL_CHILD_COMMERCE_CODE_KEY.to_string(),
-                        commerce_code.clone().into(),
-                    );
-                    object.insert(
-                        MALL_CHILD_BUY_ORDER_KEY.to_string(),
-                        buy_order.clone().into(),
-                    );
-                }
-                metadata
+                // Only what the body carries: these keys go over the stored ones, and a value
+                // missing from a later read must not erase it.
+                let mall_store = response.mall_store.as_ref();
+                let metadata: serde_json::Map<String, serde_json::Value> = [
+                    (
+                        "authorization_code",
+                        response.authorization_code.clone().map(Into::into),
+                    ),
+                    (
+                        "payment_type_code",
+                        response.payment_type_code.clone().map(Into::into),
+                    ),
+                    (
+                        "installments_number",
+                        response.installments_number.map(Into::into),
+                    ),
+                    (
+                        MALL_CHILD_COMMERCE_CODE_KEY,
+                        mall_store.map(|(commerce_code, _)| commerce_code.clone().into()),
+                    ),
+                    (
+                        MALL_CHILD_BUY_ORDER_KEY,
+                        mall_store.map(|(_, buy_order)| buy_order.clone().into()),
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(key, value)| value.map(|value| (key.to_string(), value)))
+                .collect();
+                serde_json::Value::Object(metadata)
             });
             (
                 outcome.status,
@@ -2403,6 +2467,116 @@ mod tests {
         let error = expect_failure(router_data.response);
         assert_eq!(error.code, "-4");
         assert_eq!(error.message, "Rejected by the card issuer");
+    }
+
+    /// Transbank may have charged: a definitive failure would never be read again, so the
+    /// attempt waits for a status read.
+    #[test]
+    fn a_commit_without_a_recognizable_outcome_stays_pending() {
+        let no_status = r#"{"buy_order":"pay_1","response_code":0}"#;
+        let new_status = COMMIT_APPROVED.replace("AUTHORIZED", "SOMETHING_NEW");
+        let no_response_code = COMMIT_APPROVED.replace(r#""response_code":0,"#, "");
+        let no_details = r#"{"vci":"TSY","details":[],"buy_order":"pay_1"}"#;
+        let mall_without_status = MALL_COMMIT_APPROVED.replace(r#""status":"AUTHORIZED","#, "");
+        for (router_data, body) in [
+            (plain_complete_router_data(), "{}"),
+            (plain_complete_router_data(), no_status),
+            (plain_complete_router_data(), new_status.as_str()),
+            (plain_complete_router_data(), no_response_code.as_str()),
+            (mall_complete_router_data(), no_details),
+            (mall_complete_router_data(), mall_without_status.as_str()),
+        ] {
+            let router_data = commit(router_data, body);
+            assert_eq!(router_data.status, enums::AttemptStatus::Pending, "{body}");
+            match router_data.response.unwrap() {
+                PaymentsResponseData::TransactionResponse { resource_id, .. } => {
+                    assert_eq!(resource_id.get_connector_transaction_id().unwrap(), TOKEN);
+                }
+                other => panic!("expected a transaction response, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_commit_with_a_rejection_code_fails_even_without_a_status() {
+        let body = COMMIT_REJECTED.replace(r#""status":"FAILED","#, "");
+        let router_data = commit(plain_complete_router_data(), &body);
+        assert_eq!(router_data.status, enums::AttemptStatus::Failure);
+        assert_eq!(expect_failure(router_data.response).code, "-1");
+    }
+
+    /// The status read that resolves a commit left pending.
+    #[test]
+    fn psync_resolves_a_commit_left_pending() {
+        let charged = sync(enums::AttemptStatus::Pending, COMMIT_APPROVED);
+        assert_eq!(charged.status, enums::AttemptStatus::Charged);
+        let failed = sync(enums::AttemptStatus::Pending, COMMIT_REJECTED);
+        assert_eq!(failed.status, enums::AttemptStatus::Failure);
+        assert_eq!(expect_failure(failed.response).code, "-1");
+        let no_response_code = COMMIT_APPROVED.replace(r#""response_code":0,"#, "");
+        let unresolved = sync(enums::AttemptStatus::Pending, &no_response_code);
+        assert_eq!(unresolved.status, enums::AttemptStatus::Pending);
+        assert!(unresolved.response.is_ok());
+    }
+
+    #[test]
+    fn a_status_read_never_erases_the_stored_authorization_data() {
+        let stored = serde_json::json!({
+            "authorization_code": "1213",
+            "payment_type_code": "VN",
+            "installments_number": 3,
+        });
+        for body in [r#"{"status":"AUTHORIZED","response_code":0}"#, "{}"] {
+            let mut data = sync_router_data(enums::AttemptStatus::Charged);
+            data.request.connector_meta = Some(stored.clone());
+            let router_data: PaymentsSyncRouterData = RouterData::try_from(ResponseRouterData {
+                response: serde_json::from_str::<WebpayTransactionResponse>(body).unwrap(),
+                data,
+                http_code: 200,
+            })
+            .unwrap();
+            assert_eq!(
+                transaction_metadata(&router_data.response),
+                Some(stored.clone()),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_status_that_denies_the_charge_contradicts_a_charged_payment() {
+        let contradicts = |body: &str| {
+            contradicts_charge(
+                &serde_json::from_str::<WebpayTransactionResponse>(body)
+                    .unwrap()
+                    .transaction(),
+            )
+        };
+        let captured = COMMIT_APPROVED.replace("AUTHORIZED", "CAPTURED");
+        for body in [
+            COMMIT_APPROVED,
+            captured.as_str(),
+            STATUS_NULLIFIED,
+            STATUS_REVERSED,
+            STATUS_PARTIALLY_NULLIFIED,
+        ] {
+            assert!(!contradicts(body), "{body}");
+        }
+        let rejected_code =
+            COMMIT_APPROVED.replace(r#""response_code":0"#, r#""response_code":-1"#);
+        for body in [
+            STATUS_FAILED,
+            STATUS_INITIALIZED,
+            COMMIT_REJECTED,
+            rejected_code.as_str(),
+            "{}",
+        ] {
+            assert!(contradicts(body), "{body}");
+        }
+    }
+
+    fn plain_complete_router_data() -> PaymentsCompleteAuthorizeRouterData {
+        complete_router_data(Some(query_return(&format!("token_ws={TOKEN}"))))
     }
 
     #[test]
