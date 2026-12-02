@@ -1002,6 +1002,10 @@ fn transaction_outcome(
             | WebpayTransactionStatus::Captured
             | WebpayTransactionStatus::PartiallyNullified,
         ) if approved => TransactionOutcome::status(enums::AttemptStatus::Charged),
+        // A payment closed in Hyperswitch is not reopened: a later return would commit it.
+        (WebpayResponseSource::Status, _) if is_closed(current_status) => {
+            TransactionOutcome::status(current_status)
+        }
         (WebpayResponseSource::Status, WebpayTransactionStatus::Initialized) => {
             TransactionOutcome::status(enums::AttemptStatus::AuthenticationPending)
         }
@@ -2439,6 +2443,35 @@ mod tests {
                     "{status:?} {query}"
                 );
             }
+        }
+    }
+
+    /// A sync must not reopen it (a later return would commit); money Transbank does hold is
+    /// still reported.
+    #[test]
+    fn a_status_read_never_reopens_a_cancelled_payment() {
+        for status in [
+            enums::AttemptStatus::Voided,
+            enums::AttemptStatus::VoidedPostCharge,
+            enums::AttemptStatus::VoidInitiated,
+            enums::AttemptStatus::Expired,
+        ] {
+            for body in [
+                STATUS_INITIALIZED,
+                STATUS_PAID_NOT_COMMITTED,
+                STATUS_FAILED,
+                STATUS_REVERSED,
+                STATUS_NULLIFIED,
+                "{}",
+            ] {
+                let router_data = sync(status, body);
+                assert_eq!(router_data.status, status, "{body}");
+                assert!(router_data.response.is_ok(), "{body}");
+            }
+            assert_eq!(
+                sync(status, COMMIT_APPROVED).status,
+                enums::AttemptStatus::Charged
+            );
         }
     }
 
