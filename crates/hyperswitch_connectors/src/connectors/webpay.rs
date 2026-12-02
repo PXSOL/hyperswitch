@@ -345,9 +345,10 @@ impl ConnectorIntegration<Authorize, PaymentsAuthorizeData, PaymentsResponseData
 
 // ============================================================================
 // CompleteAuthorize: the buyer is back at the complete-authorize URL. A return with only
-// `token_ws` commits (PUT /transactions/{token}); any other return that reaches this flow
-// only reads the status (GET), so it is never committed. The returns Webpay documents as not
-// paid already ended failed in `get_flow_type` without calling Transbank.
+// `token_ws` commits (PUT /transactions/{token}); any other return only reads the status (GET), so
+// it is never committed, and a payment cancelled in Hyperswitch is refused. Nothing here fails an
+// attempt Transbank may have charged: an error or an answer that does not settle it leaves it
+// pending for a status read.
 // ============================================================================
 
 impl ConnectorIntegration<CompleteAuthorize, CompleteAuthorizeData, PaymentsResponseData>
@@ -416,10 +417,20 @@ impl ConnectorIntegration<CompleteAuthorize, CompleteAuthorizeData, PaymentsResp
         event_builder: Option<&mut ConnectorEvent>,
         res: Response,
     ) -> CustomResult<PaymentsCompleteAuthorizeRouterData, errors::ConnectorError> {
-        let response: webpay::WebpayTransactionResponse = res
-            .response
-            .parse_struct("WebpayTransactionResponse")
-            .change_context(errors::ConnectorError::ResponseDeserializationFailed)?;
+        let parsed: CustomResult<webpay::WebpayTransactionResponse, _> =
+            res.response.parse_struct("WebpayTransactionResponse");
+        let response = match (parsed, webpay::complete_authorize_action(data)?) {
+            (Ok(response), _) => response,
+            // A 2xx commit may have charged whatever its body says: no outcome, so pending.
+            (Err(error), webpay::WebpayCompleteAction::Commit { .. }) => {
+                router_env::logger::warn!(?error, "webpay: unreadable commit body");
+                webpay::WebpayTransactionResponse::default()
+            }
+            (Err(error), webpay::WebpayCompleteAction::StatusCheck { .. }) => {
+                return Err(error)
+                    .change_context(errors::ConnectorError::ResponseDeserializationFailed)
+            }
+        };
         event_builder.map(|i| i.set_response_body(&response));
         router_env::logger::info!(connector_response=?response);
         RouterData::try_from(ResponseRouterData {
@@ -434,23 +445,26 @@ impl ConnectorIntegration<CompleteAuthorize, CompleteAuthorizeData, PaymentsResp
         res: Response,
         event_builder: Option<&mut ConnectorEvent>,
     ) -> CustomResult<ErrorResponse, errors::ConnectorError> {
-        self.build_error_response(res, event_builder)
+        let mut error = self.build_error_response(res, event_builder)?;
+        // The router fails a CompleteAuthorize error that carries no attempt status.
+        if !webpay::is_aborted_commit(&error) {
+            error.attempt_status = Some(enums::AttemptStatus::Pending);
+        }
+        Ok(error)
     }
 }
 
 impl ConnectorRedirectResponse for Webpay {
     fn get_flow_type(
         &self,
-        query_params: &str,
-        json_payload: Option<serde_json::Value>,
+        _query_params: &str,
+        _json_payload: Option<serde_json::Value>,
         action: PaymentAction,
     ) -> CustomResult<CallConnectorAction, errors::ConnectorError> {
         match action {
-            PaymentAction::CompleteAuthorize => Ok(webpay::redirect_flow_action(
-                query_params,
-                json_payload.as_ref(),
-            )),
-            PaymentAction::PSync | PaymentAction::PaymentAuthenticateCompleteAuthorize => {
+            PaymentAction::PSync
+            | PaymentAction::CompleteAuthorize
+            | PaymentAction::PaymentAuthenticateCompleteAuthorize => {
                 Ok(CallConnectorAction::Trigger)
             }
         }

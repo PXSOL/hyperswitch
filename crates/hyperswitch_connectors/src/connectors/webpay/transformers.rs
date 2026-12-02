@@ -4,13 +4,13 @@
 //! Transbank's hosted page; the buyer is sent there by a form POST carrying `token_ws`, pays,
 //! and comes back to `return_url` (Hyperswitch's complete-authorize URL). Only a return that
 //! carries `token_ws` alone is confirmed with `PUT /transactions/{token}` (the commit); every
-//! other return (buyer abort, timeout, payment form error) ends the payment failed without
-//! committing. `GET /transactions/{token}` is the status, `POST /transactions/{token}/refunds`
-//! reverses or nullifies. Webpay has no webhooks.
+//! other return (buyer abort, timeout, payment form error) is never committed: the transaction
+//! is read, and the payment ends failed if it is not paid. `GET /transactions/{token}` is the
+//! status, `POST /transactions/{token}/refunds` reverses or nullifies. Webpay has no webhooks.
 
 use std::collections::HashMap;
 
-use common_enums::{enums, CallConnectorAction};
+use common_enums::enums;
 use common_utils::{
     errors::CustomResult,
     request::Method,
@@ -561,11 +561,11 @@ pub enum WebpayReturn {
     /// decides.
     Commit { token: String },
     /// `TBK_TOKEN` without `token_ws`: the buyer cancelled on Webpay's page.
-    Aborted,
+    Aborted { token: String },
     /// Only `TBK_ORDEN_COMPRA` / `TBK_ID_SESION`: the buyer ran out of time on Webpay's page.
-    TimedOut,
+    TimedOut { buy_order: Option<String> },
     /// `token_ws` and `TBK_TOKEN`: the payment form failed and the buyer chose to go back.
-    FormError,
+    FormError { token: String },
     /// None of Transbank's parameters.
     Unknown,
 }
@@ -618,11 +618,13 @@ pub fn classify_return(query: Option<&str>, payload: Option<&serde_json::Value>)
         }
     }
     match (fields.token_ws, fields.tbk_token) {
-        (Some(_), Some(_)) => WebpayReturn::FormError,
+        (Some(_), Some(token)) => WebpayReturn::FormError { token },
         (Some(token), None) => WebpayReturn::Commit { token },
-        (None, Some(_)) => WebpayReturn::Aborted,
+        (None, Some(token)) => WebpayReturn::Aborted { token },
         (None, None) if fields.tbk_orden_compra.is_some() || fields.tbk_id_sesion.is_some() => {
-            WebpayReturn::TimedOut
+            WebpayReturn::TimedOut {
+                buy_order: fields.tbk_orden_compra,
+            }
         }
         (None, None) => WebpayReturn::Unknown,
     }
@@ -640,25 +642,14 @@ pub fn classify_redirect_response(
     classify_return(query, payload)
 }
 
-/// What the router does with a return to the complete-authorize URL. Returns that Webpay
-/// documents as not paid end the attempt failed here, without calling Transbank and never
-/// committing; a `token_ws`-only return goes to the commit, and an unrecognised one to a
-/// status check that only reads (see `WebpayCompleteAction`).
-pub fn redirect_flow_action(
-    query: &str,
-    payload: Option<&serde_json::Value>,
-) -> CallConnectorAction {
-    let (error_code, error_message) = match classify_return(Some(query), payload) {
-        WebpayReturn::Commit { .. } | WebpayReturn::Unknown => return CallConnectorAction::Trigger,
-        WebpayReturn::Aborted => (ABORTED_ERROR_CODE, ABORTED_ERROR_MESSAGE),
-        WebpayReturn::TimedOut => (TIMEOUT_ERROR_CODE, TIMEOUT_ERROR_MESSAGE),
-        WebpayReturn::FormError => (FORM_ERROR_CODE, FORM_ERROR_MESSAGE),
-    };
-    CallConnectorAction::StatusUpdate {
-        status: enums::AttemptStatus::Failure,
-        error_code: Some(error_code.to_string()),
-        error_message: Some(error_message.to_string()),
-    }
+/// Whether a commit error says the buyer aborted ("Invalid finished state: aborted"), the one
+/// commit error that is final: any other leaves the result unknown.
+pub fn is_aborted_commit(error: &ErrorResponse) -> bool {
+    error.status_code == 422
+        && error
+            .message
+            .to_lowercase()
+            .contains("finished state: aborted")
 }
 
 /// The call CompleteAuthorize makes.
@@ -668,20 +659,31 @@ pub enum WebpayCompleteAction {
     Commit { token: String },
     /// `GET /transactions/{token}`: the return did not carry `token_ws` alone, so the
     /// transaction is only read, never committed.
-    StatusCheck { token: String },
+    StatusCheck {
+        token: String,
+        unpaid: Option<UnpaidReturn>,
+    },
 }
+
+/// A return Webpay documents as not paid: the code and message the attempt ends with when the
+/// transaction is read and is not paid.
+pub type UnpaidReturn = (&'static str, &'static str);
 
 impl WebpayCompleteAction {
     pub fn token(&self) -> &str {
         match self {
-            Self::Commit { token } | Self::StatusCheck { token } => token,
+            Self::Commit { token } | Self::StatusCheck { token, .. } => token,
         }
     }
 }
 
 /// Decides the CompleteAuthorize call. The token to commit is the one created for this
 /// attempt; a `token_ws` that is not that token is refused, so a return can never commit
-/// another transaction.
+/// another transaction. A `Pending` attempt (a commit or a read of unknown result) is committed
+/// again: Transbank's commit is idempotent, and an error leaves it pending. The returns Webpay
+/// documents as not paid are read (another return may have paid the transaction), and end the
+/// attempt only when they name this transaction. A payment closed in Hyperswitch is refused:
+/// the buyer may still pay on Transbank's page, and an uncommitted transaction is not charged.
 pub fn complete_authorize_action(
     router_data: &PaymentsCompleteAuthorizeRouterData,
 ) -> CustomResult<WebpayCompleteAction, errors::ConnectorError> {
@@ -691,23 +693,44 @@ pub fn complete_authorize_action(
         .clone()
         .filter(|token| !token.is_empty())
         .ok_or(errors::ConnectorError::MissingConnectorTransactionID)?;
-    match classify_redirect_response(router_data.request.redirect_response.as_ref()) {
-        WebpayReturn::Commit { token } if token == stored_token => {
-            Ok(WebpayCompleteAction::Commit {
+    if is_closed(router_data.status) {
+        return Err(report!(errors::ConnectorError::FlowNotSupported {
+            flow: "Payment of a cancelled or expired payment".to_string(),
+            connector: WEBPAY_CONNECTOR_NAME.to_string(),
+        }));
+    }
+    let unpaid = match classify_redirect_response(router_data.request.redirect_response.as_ref()) {
+        WebpayReturn::Commit { token } if token != stored_token => {
+            return Err(report!(errors::ConnectorError::InvalidDataFormat {
+                field_name: TOKEN_WS.into(),
+            }))
+            .attach_printable("token_ws is not the Webpay transaction created for this attempt")
+        }
+        WebpayReturn::Commit { .. } => {
+            return Ok(WebpayCompleteAction::Commit {
                 token: stored_token,
             })
         }
-        WebpayReturn::Commit { .. } => Err(report!(errors::ConnectorError::InvalidDataFormat {
-            field_name: TOKEN_WS.into(),
-        }))
-        .attach_printable("token_ws is not the Webpay transaction created for this attempt"),
-        WebpayReturn::Aborted
-        | WebpayReturn::TimedOut
-        | WebpayReturn::FormError
-        | WebpayReturn::Unknown => Ok(WebpayCompleteAction::StatusCheck {
-            token: stored_token,
-        }),
-    }
+        WebpayReturn::Aborted { token } if token == stored_token => {
+            Some((ABORTED_ERROR_CODE, ABORTED_ERROR_MESSAGE))
+        }
+        WebpayReturn::FormError { token } if token == stored_token => {
+            Some((FORM_ERROR_CODE, FORM_ERROR_MESSAGE))
+        }
+        WebpayReturn::TimedOut { buy_order }
+            if buy_order.as_ref() == Some(&router_data.connector_request_reference_id) =>
+        {
+            Some((TIMEOUT_ERROR_CODE, TIMEOUT_ERROR_MESSAGE))
+        }
+        WebpayReturn::Aborted { .. }
+        | WebpayReturn::FormError { .. }
+        | WebpayReturn::TimedOut { .. }
+        | WebpayReturn::Unknown => None,
+    };
+    Ok(WebpayCompleteAction::StatusCheck {
+        token: stored_token,
+        unpaid,
+    })
 }
 
 // ============================================================================
@@ -736,7 +759,7 @@ pub struct WebpayCardDetail {
 
 /// Body of both the commit and the status. A Mall transaction carries the outcome in
 /// `details` (one entry per store; this connector creates one) instead of at the top level.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct WebpayTransactionResponse {
     pub vci: Option<String>,
     pub amount: Option<serde_json::Number>,
@@ -783,6 +806,9 @@ pub struct WebpayTransaction {
     pub authorization_code: Option<String>,
     pub payment_type_code: Option<String>,
     pub installments_number: Option<i64>,
+    /// The body carries the buyer's card: Transbank shows it from the moment the buyer pays,
+    /// before any commit.
+    pub buyer_paid: bool,
     /// The mall buy order (the top level), as the reference of the attempt.
     pub buy_order: Option<String>,
     /// Mall only: the store code and buy order Transbank reports.
@@ -791,6 +817,7 @@ pub struct WebpayTransaction {
 
 impl WebpayTransactionResponse {
     pub fn transaction(&self) -> WebpayTransaction {
+        let buyer_paid = self.vci.is_some() || self.card_detail.is_some();
         match self.details.as_ref().and_then(|details| details.first()) {
             Some(detail) => WebpayTransaction {
                 status: detail.status.unwrap_or(WebpayTransactionStatus::Unknown),
@@ -800,6 +827,7 @@ impl WebpayTransactionResponse {
                 authorization_code: detail.authorization_code.clone(),
                 payment_type_code: detail.payment_type_code.clone(),
                 installments_number: detail.installments_number,
+                buyer_paid,
                 buy_order: self.buy_order.clone(),
                 mall_store: detail.commerce_code.clone().zip(detail.buy_order.clone()),
             },
@@ -811,6 +839,7 @@ impl WebpayTransactionResponse {
                 authorization_code: self.authorization_code.clone(),
                 payment_type_code: self.payment_type_code.clone(),
                 installments_number: self.installments_number,
+                buyer_paid,
                 buy_order: self.buy_order.clone(),
                 mall_store: None,
             },
@@ -874,6 +903,64 @@ impl TransactionOutcome {
     }
 }
 
+/// The body says neither that the buyer was charged nor that the charge was rejected: no
+/// (recognizable) status and no rejection code, or a status that holds money without its code.
+fn has_no_outcome(response: &WebpayTransaction) -> bool {
+    match response.status {
+        WebpayTransactionStatus::Unknown => response
+            .response_code
+            .is_none_or(|code| code == APPROVED_RESPONSE_CODE),
+        WebpayTransactionStatus::Authorized
+        | WebpayTransactionStatus::Captured
+        | WebpayTransactionStatus::PartiallyNullified => response.response_code.is_none(),
+        WebpayTransactionStatus::Initialized
+        | WebpayTransactionStatus::Reversed
+        | WebpayTransactionStatus::Failed
+        | WebpayTransactionStatus::Nullified => false,
+    }
+}
+
+/// A commit answer that does not settle the payment: no outcome, or a status Transbank does not
+/// document for a commit and that does not say the money was refused or given back.
+fn commit_is_unsettled(response: &WebpayTransaction) -> bool {
+    has_no_outcome(response)
+        || (matches!(
+            response.status,
+            WebpayTransactionStatus::Initialized
+                | WebpayTransactionStatus::Captured
+                | WebpayTransactionStatus::PartiallyNullified
+        ) && response
+            .response_code
+            .is_none_or(|code| code == APPROVED_RESPONSE_CODE))
+}
+
+/// Payments Hyperswitch closed without a charge: a buyer who comes back must not be charged.
+fn is_closed(status: enums::AttemptStatus) -> bool {
+    matches!(
+        status,
+        enums::AttemptStatus::Voided
+            | enums::AttemptStatus::VoidedPostCharge
+            | enums::AttemptStatus::VoidInitiated
+            | enums::AttemptStatus::Expired
+    )
+}
+
+/// Whether a status read denies a charge Hyperswitch holds: anything but an approved
+/// authorization, its capture, or one of its refunds.
+fn contradicts_charge(response: &WebpayTransaction) -> bool {
+    match response.status {
+        WebpayTransactionStatus::Authorized | WebpayTransactionStatus::Captured => {
+            response.response_code != Some(APPROVED_RESPONSE_CODE)
+        }
+        WebpayTransactionStatus::Reversed
+        | WebpayTransactionStatus::Nullified
+        | WebpayTransactionStatus::PartiallyNullified => false,
+        WebpayTransactionStatus::Initialized
+        | WebpayTransactionStatus::Failed
+        | WebpayTransactionStatus::Unknown => true,
+    }
+}
+
 fn is_charged(status: enums::AttemptStatus) -> bool {
     matches!(
         status,
@@ -883,8 +970,10 @@ fn is_charged(status: enums::AttemptStatus) -> bool {
 
 /// The attempt status a transaction body means.
 ///
-/// A commit is approved only when `response_code` is 0 and `status` is `AUTHORIZED`; anything
-/// else fails. A status read also knows the attempt status: a payment Hyperswitch already
+/// A commit is approved only when `response_code` is 0 and `status` is `AUTHORIZED`; any other
+/// outcome fails, and an answer that does not settle it (see `commit_is_unsettled`) leaves the
+/// attempt pending for a status read to resolve: Transbank may have charged, and a failed attempt
+/// is never read again. A status read also knows the attempt status: a payment Hyperswitch already
 /// charged stays charged whatever Transbank reports (a reversal or nullification is one of its
 /// refunds, which Hyperswitch tracks on their own).
 fn transaction_outcome(
@@ -897,6 +986,9 @@ fn transaction_outcome(
         (WebpayResponseSource::Commit, WebpayTransactionStatus::Authorized) if approved => {
             TransactionOutcome::status(enums::AttemptStatus::Charged)
         }
+        (WebpayResponseSource::Commit, _) if commit_is_unsettled(response) => {
+            TransactionOutcome::status(enums::AttemptStatus::Pending)
+        }
         (WebpayResponseSource::Commit, _) => TransactionOutcome::failure(response),
         // A status read never downgrades a payment Hyperswitch already charged: reversals and
         // nullifications are its refunds (reported apart, see `reported_activity`), and no
@@ -906,21 +998,48 @@ fn transaction_outcome(
         }
         (
             WebpayResponseSource::Status,
-            WebpayTransactionStatus::Authorized | WebpayTransactionStatus::Captured,
+            WebpayTransactionStatus::Authorized
+            | WebpayTransactionStatus::Captured
+            | WebpayTransactionStatus::PartiallyNullified,
         ) if approved => TransactionOutcome::status(enums::AttemptStatus::Charged),
+        // A payment closed in Hyperswitch is not reopened: a later return would commit it.
+        (WebpayResponseSource::Status, _) if is_closed(current_status) => {
+            TransactionOutcome::status(current_status)
+        }
         (WebpayResponseSource::Status, WebpayTransactionStatus::Initialized) => {
             TransactionOutcome::status(enums::AttemptStatus::AuthenticationPending)
         }
         (WebpayResponseSource::Status, WebpayTransactionStatus::Unknown) => {
             TransactionOutcome::status(current_status)
         }
+        (WebpayResponseSource::Status, _) if has_no_outcome(response) => {
+            TransactionOutcome::status(current_status)
+        }
         (WebpayResponseSource::Status, _) => TransactionOutcome::failure(response),
+    }
+}
+
+/// The outcome of a return Webpay documents as not paid, once its transaction reads
+/// `INITIALIZED`: failed if the buyer never paid, so no commit can be running at Transbank.
+fn unpaid_outcome(
+    (code, message): UnpaidReturn,
+    response: &WebpayTransaction,
+    current_status: enums::AttemptStatus,
+) -> TransactionOutcome {
+    if is_charged(current_status) || response.buyer_paid {
+        TransactionOutcome::status(current_status)
+    } else {
+        TransactionOutcome {
+            status: enums::AttemptStatus::Failure,
+            error: Some((code.to_string(), message.to_string())),
+        }
     }
 }
 
 fn transaction_router_response(
     response: &WebpayTransaction,
     source: WebpayResponseSource,
+    unpaid: Option<UnpaidReturn>,
     current_status: enums::AttemptStatus,
     token: String,
     http_code: u16,
@@ -928,7 +1047,23 @@ fn transaction_router_response(
     enums::AttemptStatus,
     Result<PaymentsResponseData, ErrorResponse>,
 ) {
-    let outcome = transaction_outcome(response, source, current_status);
+    if source == WebpayResponseSource::Status
+        && is_charged(current_status)
+        && contradicts_charge(response)
+    {
+        router_env::logger::warn!(
+            webpay_status = ?response.status,
+            response_code = ?response.response_code,
+            buy_order = ?response.buy_order,
+            "webpay: a status read denies a payment held as charged; it stays charged"
+        );
+    }
+    let outcome = match unpaid {
+        Some(unpaid) if response.status == WebpayTransactionStatus::Initialized => {
+            unpaid_outcome(unpaid, response, current_status)
+        }
+        _ => transaction_outcome(response, source, current_status),
+    };
     let reference = response.buy_order.clone();
     match outcome.error {
         Some((code, message)) => (
@@ -949,24 +1084,35 @@ fn transaction_router_response(
         ),
         None => {
             let connector_metadata = (outcome.status == enums::AttemptStatus::Charged).then(|| {
-                let mut metadata = serde_json::json!({
-                    "authorization_code": response.authorization_code,
-                    "payment_type_code": response.payment_type_code,
-                    "installments_number": response.installments_number,
-                });
-                if let (Some((commerce_code, buy_order)), Some(object)) =
-                    (response.mall_store.as_ref(), metadata.as_object_mut())
-                {
-                    object.insert(
-                        MALL_CHILD_COMMERCE_CODE_KEY.to_string(),
-                        commerce_code.clone().into(),
-                    );
-                    object.insert(
-                        MALL_CHILD_BUY_ORDER_KEY.to_string(),
-                        buy_order.clone().into(),
-                    );
-                }
-                metadata
+                // Only what the body carries: these keys go over the stored ones, and a value
+                // missing from a later read must not erase it.
+                let mall_store = response.mall_store.as_ref();
+                let metadata: serde_json::Map<String, serde_json::Value> = [
+                    (
+                        "authorization_code",
+                        response.authorization_code.clone().map(Into::into),
+                    ),
+                    (
+                        "payment_type_code",
+                        response.payment_type_code.clone().map(Into::into),
+                    ),
+                    (
+                        "installments_number",
+                        response.installments_number.map(Into::into),
+                    ),
+                    (
+                        MALL_CHILD_COMMERCE_CODE_KEY,
+                        mall_store.map(|(commerce_code, _)| commerce_code.clone().into()),
+                    ),
+                    (
+                        MALL_CHILD_BUY_ORDER_KEY,
+                        mall_store.map(|(_, buy_order)| buy_order.clone().into()),
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(key, value)| value.map(|value| (key.to_string(), value)))
+                .collect();
+                serde_json::Value::Object(metadata)
             });
             (
                 outcome.status,
@@ -1009,13 +1155,16 @@ impl
         >,
     ) -> Result<Self, Self::Error> {
         let action = complete_authorize_action(&item.data)?;
-        let source = match action {
-            WebpayCompleteAction::Commit { .. } => WebpayResponseSource::Commit,
-            WebpayCompleteAction::StatusCheck { .. } => WebpayResponseSource::Status,
+        let (source, unpaid) = match action {
+            WebpayCompleteAction::Commit { .. } => (WebpayResponseSource::Commit, None),
+            WebpayCompleteAction::StatusCheck { unpaid, .. } => {
+                (WebpayResponseSource::Status, unpaid)
+            }
         };
         let (status, response) = transaction_router_response(
             &item.response.transaction(),
             source,
+            unpaid,
             item.data.status,
             action.token().to_string(),
             item.http_code,
@@ -1069,6 +1218,7 @@ impl
         let (status, response) = transaction_router_response(
             &transaction,
             WebpayResponseSource::Status,
+            None,
             item.data.status,
             token,
             item.http_code,
@@ -1288,14 +1438,20 @@ impl TryFrom<RefundsResponseRouterData<Execute, WebpayRefundResponse>>
                 refund_status: enums::RefundStatus::Success,
             }),
             WebpayRefundType::Nullified => match item.response.response_code {
-                None | Some(APPROVED_RESPONSE_CODE) => Ok(RefundsResponseData {
+                // Without its code the nullification is not confirmed: left pending, like an
+                // undocumented type.
+                code @ (None | Some(APPROVED_RESPONSE_CODE)) => Ok(RefundsResponseData {
                     connector_refund_id: item
                         .response
                         .authorization_code
                         .clone()
                         .filter(|code| !code.is_empty())
                         .unwrap_or(refund_id),
-                    refund_status: enums::RefundStatus::Success,
+                    refund_status: if code.is_some() {
+                        enums::RefundStatus::Success
+                    } else {
+                        enums::RefundStatus::Pending
+                    },
                 }),
                 Some(code) => {
                     let message = refund_code_message(code);
@@ -1771,19 +1927,6 @@ mod tests {
         }
     }
 
-    /// `CallConnectorAction` has no `Debug`: compare through this projection instead.
-    fn describe(action: CallConnectorAction) -> String {
-        match action {
-            CallConnectorAction::Trigger => "trigger".to_string(),
-            CallConnectorAction::StatusUpdate {
-                status,
-                error_code,
-                error_message,
-            } => format!("status_update {status:?} {error_code:?} {error_message:?}"),
-            _ => "other".to_string(),
-        }
-    }
-
     // ------------------------------------------------------------------
     // Auth, environment and identifiers
     // ------------------------------------------------------------------
@@ -2133,65 +2276,342 @@ mod tests {
                 token: TOKEN.to_string()
             }
         );
-        assert_eq!(
-            describe(redirect_flow_action(&format!("token_ws={TOKEN}"), None)),
-            "trigger"
-        );
+    }
+
+    fn abort_query() -> String {
+        format!("TBK_TOKEN={TOKEN}&TBK_ORDEN_COMPRA={ATTEMPT_ID}&TBK_ID_SESION=pay_1")
+    }
+
+    fn timeout_query() -> String {
+        format!("TBK_ORDEN_COMPRA={ATTEMPT_ID}&TBK_ID_SESION=pay_1")
+    }
+
+    fn form_error_query() -> String {
+        format!("token_ws={TOKEN}&{}", abort_query())
+    }
+
+    fn returned_with(
+        query: &str,
+        status: enums::AttemptStatus,
+    ) -> PaymentsCompleteAuthorizeRouterData {
+        let mut router_data = complete_router_data(Some(query_return(query)));
+        router_data.status = status;
+        router_data
+    }
+
+    /// The documented unpaid returns and the code each one ends with.
+    fn unpaid_returns() -> [(String, &'static str, &'static str); 3] {
+        [
+            (abort_query(), "TBK_ABORTED", ABORTED_ERROR_MESSAGE),
+            (timeout_query(), "TBK_TIMEOUT", TIMEOUT_ERROR_MESSAGE),
+            (form_error_query(), "TBK_FORM_ERROR", FORM_ERROR_MESSAGE),
+        ]
     }
 
     #[test]
-    fn a_buyer_abort_fails_without_calling_webpay() {
-        let query = format!("TBK_TOKEN={TOKEN}&TBK_ORDEN_COMPRA={ATTEMPT_ID}&TBK_ID_SESION=pay_1");
-        assert_eq!(classify_return(Some(&query), None), WebpayReturn::Aborted);
+    fn unpaid_returns_are_classified_from_query_or_form() {
+        let aborted = WebpayReturn::Aborted {
+            token: TOKEN.to_string(),
+        };
+        assert_eq!(classify_return(Some(&abort_query()), None), aborted);
         let form = serde_json::json!({
             "TBK_TOKEN": TOKEN,
             "TBK_ORDEN_COMPRA": ATTEMPT_ID,
             "TBK_ID_SESION": "pay_1",
         });
-        assert_eq!(classify_return(None, Some(&form)), WebpayReturn::Aborted);
+        assert_eq!(classify_return(None, Some(&form)), aborted);
         assert_eq!(
-            describe(redirect_flow_action("", Some(&form))),
-            describe(CallConnectorAction::StatusUpdate {
-                status: enums::AttemptStatus::Failure,
-                error_code: Some("TBK_ABORTED".to_string()),
-                error_message: Some(ABORTED_ERROR_MESSAGE.to_string()),
-            })
+            classify_return(Some(&timeout_query()), None),
+            WebpayReturn::TimedOut {
+                buy_order: Some(ATTEMPT_ID.to_string())
+            }
         );
-    }
-
-    #[test]
-    fn a_timeout_fails_without_calling_webpay() {
-        let query = format!("TBK_ORDEN_COMPRA={ATTEMPT_ID}&TBK_ID_SESION=pay_1");
-        assert_eq!(classify_return(Some(&query), None), WebpayReturn::TimedOut);
-        assert_eq!(
-            describe(redirect_flow_action(&query, None)),
-            describe(CallConnectorAction::StatusUpdate {
-                status: enums::AttemptStatus::Failure,
-                error_code: Some("TBK_TIMEOUT".to_string()),
-                error_message: Some(TIMEOUT_ERROR_MESSAGE.to_string()),
-            })
-        );
-    }
-
-    #[test]
-    fn a_form_error_with_token_ws_and_tbk_token_is_never_committed() {
         // One parameter in the query string, the other in the body: both are read.
         let form = serde_json::json!({ "TBK_TOKEN": TOKEN });
         assert_eq!(
             classify_return(Some(&format!("token_ws={TOKEN}")), Some(&form)),
-            WebpayReturn::FormError
+            WebpayReturn::FormError {
+                token: TOKEN.to_string()
+            }
         );
+    }
+
+    /// Read, never committed: the read decides, because another return may have committed the
+    /// transaction already.
+    #[test]
+    fn an_unpaid_return_reads_the_transaction_and_ends_failed_only_if_it_is_not_paid() {
+        for (query, code, message) in unpaid_returns() {
+            let waiting = || returned_with(&query, enums::AttemptStatus::AuthenticationPending);
+            assert!(matches!(
+                complete_authorize_action(&waiting()).unwrap(),
+                WebpayCompleteAction::StatusCheck { token, .. } if token == TOKEN
+            ));
+
+            let unpaid = commit(waiting(), STATUS_INITIALIZED);
+            assert_eq!(unpaid.status, enums::AttemptStatus::Failure, "{query}");
+            let error = expect_failure(unpaid.response);
+            assert_eq!(error.code, code);
+            assert_eq!(error.message, message);
+            assert_eq!(error.connector_transaction_id.as_deref(), Some(TOKEN));
+
+            let paid = commit(waiting(), COMMIT_APPROVED);
+            assert_eq!(paid.status, enums::AttemptStatus::Charged, "{query}");
+
+            let no_outcome = commit(waiting(), "{}");
+            assert_eq!(
+                no_outcome.status,
+                enums::AttemptStatus::AuthenticationPending,
+                "{query}"
+            );
+            assert!(no_outcome.response.is_ok());
+        }
+    }
+
+    /// `Pending`: a commit or a read had no known result, so Transbank may have charged.
+    #[test]
+    fn a_pending_attempt_can_still_be_committed_by_the_buyers_return() {
+        let pending = || returned_with(&format!("token_ws={TOKEN}"), enums::AttemptStatus::Pending);
         assert_eq!(
-            describe(redirect_flow_action(
-                &format!("token_ws={TOKEN}"),
-                Some(&form)
-            )),
-            describe(CallConnectorAction::StatusUpdate {
-                status: enums::AttemptStatus::Failure,
-                error_code: Some("TBK_FORM_ERROR".to_string()),
-                error_message: Some(FORM_ERROR_MESSAGE.to_string()),
-            })
+            complete_authorize_action(&pending()).unwrap(),
+            WebpayCompleteAction::Commit {
+                token: TOKEN.to_string()
+            }
         );
+        // Transbank's commit is idempotent: the answer to the second one decides.
+        assert_eq!(
+            commit(pending(), COMMIT_APPROVED).status,
+            enums::AttemptStatus::Charged
+        );
+        let rejected = commit(pending(), COMMIT_REJECTED);
+        assert_eq!(rejected.status, enums::AttemptStatus::Failure);
+        assert_eq!(expect_failure(rejected.response).code, "-1");
+        for body in ["{}", STATUS_INITIALIZED, STATUS_PAID_NOT_COMMITTED] {
+            let router_data = commit(pending(), body);
+            assert_eq!(router_data.status, enums::AttemptStatus::Pending, "{body}");
+            assert!(router_data.response.is_ok(), "{body}");
+        }
+    }
+
+    /// Transbank shows the buyer's card data from the moment the buyer pays, before any commit:
+    /// a transaction that carries it may have a commit still running, one that does not cannot.
+    #[test]
+    fn an_unpaid_return_fails_only_a_transaction_the_buyer_never_paid() {
+        let mall_paid = MALL_STATUS_INITIALIZED.replacen(
+            '{',
+            r#"{"vci":"TSY","card_detail":{"card_number":"6623"},"#,
+            1,
+        );
+        for (query, code, _) in unpaid_returns() {
+            for status in [
+                enums::AttemptStatus::AuthenticationPending,
+                enums::AttemptStatus::Pending,
+            ] {
+                let never_paid = commit(returned_with(&query, status), STATUS_INITIALIZED);
+                assert_eq!(never_paid.status, enums::AttemptStatus::Failure, "{query}");
+                assert_eq!(expect_failure(never_paid.response).code, code);
+
+                for paid in [STATUS_PAID_NOT_COMMITTED, mall_paid.as_str(), "{}"] {
+                    let router_data = commit(returned_with(&query, status), paid);
+                    assert_eq!(router_data.status, status, "{query} {paid}");
+                    assert!(router_data.response.is_ok(), "{query} {paid}");
+                }
+                assert_eq!(
+                    commit(returned_with(&query, status), COMMIT_APPROVED).status,
+                    enums::AttemptStatus::Charged
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_return_to_a_cancelled_payment_is_refused_before_any_call() {
+        let mut queries: Vec<String> = unpaid_returns().into_iter().map(|case| case.0).collect();
+        queries.extend([format!("token_ws={TOKEN}"), String::new()]);
+        for status in [
+            enums::AttemptStatus::Voided,
+            enums::AttemptStatus::VoidedPostCharge,
+            enums::AttemptStatus::VoidInitiated,
+            enums::AttemptStatus::Expired,
+        ] {
+            for query in &queries {
+                let error = complete_authorize_action(&returned_with(query, status)).unwrap_err();
+                assert!(
+                    matches!(
+                        error.current_context(),
+                        errors::ConnectorError::FlowNotSupported { .. }
+                    ),
+                    "{status:?} {query}"
+                );
+            }
+        }
+    }
+
+    /// A sync must not reopen it (a later return would commit); money Transbank does hold is
+    /// still reported.
+    #[test]
+    fn a_status_read_never_reopens_a_cancelled_payment() {
+        for status in [
+            enums::AttemptStatus::Voided,
+            enums::AttemptStatus::VoidedPostCharge,
+            enums::AttemptStatus::VoidInitiated,
+            enums::AttemptStatus::Expired,
+        ] {
+            for body in [
+                STATUS_INITIALIZED,
+                STATUS_PAID_NOT_COMMITTED,
+                STATUS_FAILED,
+                STATUS_REVERSED,
+                STATUS_NULLIFIED,
+                "{}",
+            ] {
+                let router_data = sync(status, body);
+                assert_eq!(router_data.status, status, "{body}");
+                assert!(router_data.response.is_ok(), "{body}");
+            }
+            assert_eq!(
+                sync(status, COMMIT_APPROVED).status,
+                enums::AttemptStatus::Charged
+            );
+        }
+    }
+
+    #[test]
+    fn a_commit_answer_that_does_not_settle_the_payment_stays_pending() {
+        let captured = COMMIT_APPROVED.replace("AUTHORIZED", "CAPTURED");
+        let partially_nullified = COMMIT_APPROVED.replace("AUTHORIZED", "PARTIALLY_NULLIFIED");
+        for body in [
+            STATUS_INITIALIZED,
+            captured.as_str(),
+            partially_nullified.as_str(),
+        ] {
+            let router_data = commit(plain_complete_router_data(), body);
+            assert_eq!(router_data.status, enums::AttemptStatus::Pending, "{body}");
+            assert!(router_data.response.is_ok(), "{body}");
+        }
+        let rejected = STATUS_INITIALIZED.replacen('{', r#"{"response_code":-1,"#, 1);
+        assert_eq!(
+            commit(plain_complete_router_data(), &rejected).status,
+            enums::AttemptStatus::Failure
+        );
+    }
+
+    /// Transbank keeps the rest of a partially nullified payment.
+    #[test]
+    fn psync_of_a_partially_nullified_transaction_never_charged_here_is_charged() {
+        for status in [
+            enums::AttemptStatus::AuthenticationPending,
+            enums::AttemptStatus::Pending,
+        ] {
+            let router_data = sync(status, STATUS_PARTIALLY_NULLIFIED);
+            assert_eq!(router_data.status, enums::AttemptStatus::Charged);
+            assert!(router_data.response.is_ok());
+        }
+    }
+
+    #[test]
+    fn a_nullified_refund_without_a_code_stays_pending() {
+        let router_data = refund(r#"{"type":"NULLIFIED","authorization_code":"123456"}"#);
+        let response = router_data.response.unwrap();
+        assert_eq!(response.refund_status, enums::RefundStatus::Pending);
+        assert_eq!(response.connector_refund_id, "123456");
+    }
+
+    #[test]
+    fn an_unpaid_return_of_another_transaction_does_not_fail_the_attempt() {
+        let other = "0".repeat(64);
+        for query in [
+            abort_query().replace(TOKEN, &other),
+            form_error_query()
+                .replace(&format!("TBK_TOKEN={TOKEN}"), &format!("TBK_TOKEN={other}")),
+            timeout_query().replace(ATTEMPT_ID, "pay_other_1"),
+            "TBK_ID_SESION=pay_1".to_string(),
+        ] {
+            let router_data = commit(
+                returned_with(&query, enums::AttemptStatus::AuthenticationPending),
+                STATUS_INITIALIZED,
+            );
+            assert_eq!(
+                router_data.status,
+                enums::AttemptStatus::AuthenticationPending,
+                "{query}"
+            );
+            assert!(router_data.response.is_ok(), "{query}");
+        }
+    }
+
+    fn webpay_response(status_code: u16, body: &str) -> hyperswitch_interfaces::types::Response {
+        hyperswitch_interfaces::types::Response {
+            headers: None,
+            response: bytes::Bytes::from(body.to_owned()),
+            status_code,
+        }
+    }
+
+    /// The router fails an attempt on any CompleteAuthorize error that carries no attempt
+    /// status, and the commit (or the read after it) may be of a transaction already charged.
+    #[test]
+    fn a_complete_authorize_error_leaves_the_attempt_pending_unless_the_buyer_aborted() {
+        use hyperswitch_interfaces::api::ConnectorIntegration;
+        let error = |status_code: u16, body: &str| {
+            ConnectorIntegration::<
+                CompleteAuthorize,
+                CompleteAuthorizeData,
+                PaymentsResponseData,
+            >::get_error_response(
+                crate::connectors::webpay::Webpay::new(),
+                webpay_response(status_code, body),
+                None,
+            )
+            .unwrap()
+        };
+        for (status_code, body) in [
+            (401, r#"{"error_message":"Not Authorized"}"#),
+            (404, r#"{"error_message":"Transaction not found"}"#),
+            (
+                422,
+                r#"{"error_message":"Transaction already locked by another process"}"#,
+            ),
+            (422, r#"{"error_message":"Connection aborted"}"#),
+            (429, "slow down"),
+            (520, "<html></html>"),
+        ] {
+            let error = error(status_code, body);
+            assert_eq!(
+                error.attempt_status,
+                Some(enums::AttemptStatus::Pending),
+                "{status_code}"
+            );
+            assert_eq!(error.status_code, status_code);
+        }
+        let aborted = error(
+            422,
+            r#"{"error_message":"Invalid finished state: ABORTED"}"#,
+        );
+        assert_eq!(aborted.attempt_status, None);
+        assert_eq!(aborted.message, "Invalid finished state: ABORTED");
+    }
+
+    #[test]
+    fn an_unreadable_commit_body_stays_pending_and_an_unreadable_read_is_an_error() {
+        use hyperswitch_interfaces::api::ConnectorIntegration;
+        let handle = |query: &str, body: &str| {
+            ConnectorIntegration::<
+                CompleteAuthorize,
+                CompleteAuthorizeData,
+                PaymentsResponseData,
+            >::handle_response(
+                crate::connectors::webpay::Webpay::new(),
+                &returned_with(query, enums::AttemptStatus::AuthenticationPending),
+                None,
+                webpay_response(200, body),
+            )
+        };
+        for body in ["", "null", "<html></html>", r#"{"response_code":"0"}"#] {
+            let router_data = handle(&format!("token_ws={TOKEN}"), body).unwrap();
+            assert_eq!(router_data.status, enums::AttemptStatus::Pending, "{body}");
+            assert!(router_data.response.is_ok(), "{body}");
+            assert!(handle("", body).is_err(), "{body}");
+        }
     }
 
     #[test]
@@ -2204,17 +2624,18 @@ mod tests {
             ),
             WebpayReturn::Unknown
         );
-        assert_eq!(describe(redirect_flow_action("", None)), "trigger");
         assert_eq!(
             complete_authorize_action(&complete_router_data(Some(query_return("")))).unwrap(),
             WebpayCompleteAction::StatusCheck {
-                token: TOKEN.to_string()
+                token: TOKEN.to_string(),
+                unpaid: None,
             }
         );
         assert_eq!(
             complete_authorize_action(&complete_router_data(None)).unwrap(),
             WebpayCompleteAction::StatusCheck {
-                token: TOKEN.to_string()
+                token: TOKEN.to_string(),
+                unpaid: None,
             }
         );
     }
@@ -2243,12 +2664,12 @@ mod tests {
             format!("TBK_ORDEN_COMPRA={ATTEMPT_ID}&TBK_ID_SESION=pay_1"),
             format!("token_ws={TOKEN}&TBK_TOKEN={TOKEN}"),
         ] {
-            assert_eq!(
-                complete_authorize_action(&complete_router_data(Some(query_return(&not_paid))))
-                    .unwrap(),
-                WebpayCompleteAction::StatusCheck {
-                    token: TOKEN.to_string()
-                },
+            assert!(
+                matches!(
+                    complete_authorize_action(&complete_router_data(Some(query_return(&not_paid))))
+                        .unwrap(),
+                    WebpayCompleteAction::StatusCheck { token, .. } if token == TOKEN
+                ),
                 "{not_paid}"
             );
         }
@@ -2403,6 +2824,116 @@ mod tests {
         let error = expect_failure(router_data.response);
         assert_eq!(error.code, "-4");
         assert_eq!(error.message, "Rejected by the card issuer");
+    }
+
+    /// Transbank may have charged: a definitive failure would never be read again, so the
+    /// attempt waits for a status read.
+    #[test]
+    fn a_commit_without_a_recognizable_outcome_stays_pending() {
+        let no_status = r#"{"buy_order":"pay_1","response_code":0}"#;
+        let new_status = COMMIT_APPROVED.replace("AUTHORIZED", "SOMETHING_NEW");
+        let no_response_code = COMMIT_APPROVED.replace(r#""response_code":0,"#, "");
+        let no_details = r#"{"vci":"TSY","details":[],"buy_order":"pay_1"}"#;
+        let mall_without_status = MALL_COMMIT_APPROVED.replace(r#""status":"AUTHORIZED","#, "");
+        for (router_data, body) in [
+            (plain_complete_router_data(), "{}"),
+            (plain_complete_router_data(), no_status),
+            (plain_complete_router_data(), new_status.as_str()),
+            (plain_complete_router_data(), no_response_code.as_str()),
+            (mall_complete_router_data(), no_details),
+            (mall_complete_router_data(), mall_without_status.as_str()),
+        ] {
+            let router_data = commit(router_data, body);
+            assert_eq!(router_data.status, enums::AttemptStatus::Pending, "{body}");
+            match router_data.response.unwrap() {
+                PaymentsResponseData::TransactionResponse { resource_id, .. } => {
+                    assert_eq!(resource_id.get_connector_transaction_id().unwrap(), TOKEN);
+                }
+                other => panic!("expected a transaction response, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_commit_with_a_rejection_code_fails_even_without_a_status() {
+        let body = COMMIT_REJECTED.replace(r#""status":"FAILED","#, "");
+        let router_data = commit(plain_complete_router_data(), &body);
+        assert_eq!(router_data.status, enums::AttemptStatus::Failure);
+        assert_eq!(expect_failure(router_data.response).code, "-1");
+    }
+
+    /// The status read that resolves a commit left pending.
+    #[test]
+    fn psync_resolves_a_commit_left_pending() {
+        let charged = sync(enums::AttemptStatus::Pending, COMMIT_APPROVED);
+        assert_eq!(charged.status, enums::AttemptStatus::Charged);
+        let failed = sync(enums::AttemptStatus::Pending, COMMIT_REJECTED);
+        assert_eq!(failed.status, enums::AttemptStatus::Failure);
+        assert_eq!(expect_failure(failed.response).code, "-1");
+        let no_response_code = COMMIT_APPROVED.replace(r#""response_code":0,"#, "");
+        let unresolved = sync(enums::AttemptStatus::Pending, &no_response_code);
+        assert_eq!(unresolved.status, enums::AttemptStatus::Pending);
+        assert!(unresolved.response.is_ok());
+    }
+
+    #[test]
+    fn a_status_read_never_erases_the_stored_authorization_data() {
+        let stored = serde_json::json!({
+            "authorization_code": "1213",
+            "payment_type_code": "VN",
+            "installments_number": 3,
+        });
+        for body in [r#"{"status":"AUTHORIZED","response_code":0}"#, "{}"] {
+            let mut data = sync_router_data(enums::AttemptStatus::Charged);
+            data.request.connector_meta = Some(stored.clone());
+            let router_data: PaymentsSyncRouterData = RouterData::try_from(ResponseRouterData {
+                response: serde_json::from_str::<WebpayTransactionResponse>(body).unwrap(),
+                data,
+                http_code: 200,
+            })
+            .unwrap();
+            assert_eq!(
+                transaction_metadata(&router_data.response),
+                Some(stored.clone()),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_status_that_denies_the_charge_contradicts_a_charged_payment() {
+        let contradicts = |body: &str| {
+            contradicts_charge(
+                &serde_json::from_str::<WebpayTransactionResponse>(body)
+                    .unwrap()
+                    .transaction(),
+            )
+        };
+        let captured = COMMIT_APPROVED.replace("AUTHORIZED", "CAPTURED");
+        for body in [
+            COMMIT_APPROVED,
+            captured.as_str(),
+            STATUS_NULLIFIED,
+            STATUS_REVERSED,
+            STATUS_PARTIALLY_NULLIFIED,
+        ] {
+            assert!(!contradicts(body), "{body}");
+        }
+        let rejected_code =
+            COMMIT_APPROVED.replace(r#""response_code":0"#, r#""response_code":-1"#);
+        for body in [
+            STATUS_FAILED,
+            STATUS_INITIALIZED,
+            COMMIT_REJECTED,
+            rejected_code.as_str(),
+            "{}",
+        ] {
+            assert!(contradicts(body), "{body}");
+        }
+    }
+
+    fn plain_complete_router_data() -> PaymentsCompleteAuthorizeRouterData {
+        complete_router_data(Some(query_return(&format!("token_ws={TOKEN}"))))
     }
 
     #[test]
@@ -3089,15 +3620,13 @@ mod tests {
         assert_eq!(expect_failure(failed.response.clone()).code, "-4");
         assert_eq!(reported(&failed), vec![]);
 
-        for body in [STATUS_REVERSED, STATUS_PARTIALLY_NULLIFIED] {
-            for attempt_status in [
-                enums::AttemptStatus::AuthenticationPending,
-                enums::AttemptStatus::Failure,
-            ] {
-                let router_data = sync(attempt_status, body);
-                assert_eq!(router_data.status, enums::AttemptStatus::Failure, "{body}");
-                assert_eq!(reported(&router_data), vec![], "{body}");
-            }
+        for attempt_status in [
+            enums::AttemptStatus::AuthenticationPending,
+            enums::AttemptStatus::Failure,
+        ] {
+            let router_data = sync(attempt_status, STATUS_REVERSED);
+            assert_eq!(router_data.status, enums::AttemptStatus::Failure);
+            assert_eq!(reported(&router_data), vec![]);
         }
     }
 
