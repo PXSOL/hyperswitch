@@ -4,9 +4,9 @@
 //! Transbank's hosted page; the buyer is sent there by a form POST carrying `token_ws`, pays,
 //! and comes back to `return_url` (Hyperswitch's complete-authorize URL). Only a return that
 //! carries `token_ws` alone is confirmed with `PUT /transactions/{token}` (the commit); every
-//! other return (buyer abort, timeout, payment form error) ends the payment failed without
-//! committing. `GET /transactions/{token}` is the status, `POST /transactions/{token}/refunds`
-//! reverses or nullifies. Webpay has no webhooks.
+//! other return (buyer abort, timeout, payment form error) is never committed: the transaction
+//! is read, and the payment ends failed if it is not paid. `GET /transactions/{token}` is the
+//! status, `POST /transactions/{token}/refunds` reverses or nullifies. Webpay has no webhooks.
 
 use std::collections::HashMap;
 
@@ -645,7 +645,11 @@ pub fn classify_redirect_response(
 /// Whether a commit error says the buyer aborted ("Invalid finished state: aborted"), the one
 /// commit error that is final: any other leaves the result unknown.
 pub fn is_aborted_commit(error: &ErrorResponse) -> bool {
-    error.status_code == 422 && error.message.to_lowercase().contains("aborted")
+    error.status_code == 422
+        && error
+            .message
+            .to_lowercase()
+            .contains("finished state: aborted")
 }
 
 /// The call CompleteAuthorize makes.
@@ -1873,7 +1877,6 @@ mod tests {
         }
     }
 
-    /// `CallConnectorAction` has no `Debug`: compare through this projection instead.
     // ------------------------------------------------------------------
     // Auth, environment and identifiers
     // ------------------------------------------------------------------
@@ -2410,6 +2413,7 @@ mod tests {
                 422,
                 r#"{"error_message":"Transaction already locked by another process"}"#,
             ),
+            (422, r#"{"error_message":"Connection aborted"}"#),
             (429, "slow down"),
             (520, "<html></html>"),
         ] {
