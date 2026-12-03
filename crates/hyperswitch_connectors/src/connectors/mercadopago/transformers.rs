@@ -1425,28 +1425,45 @@ const STATUS_DETAIL_PENDING_CHALLENGE: &str = "pending_challenge";
 const MERCADOPAGO_POST_MESSAGE_ORIGINS: [&str; 2] =
     ["https://api.mercadopago.com", "https://www.mercadopago.com"];
 
-/// Domain a 3DS challenge URL must be on (the domain itself or a subdomain of it).
-const MERCADOPAGO_CHALLENGE_DOMAIN: &str = "mercadopago.com";
-
 /// The `external_resource_url` of a challenge, parsed, when it is one the page can use: https,
-/// no userinfo, and a host on `mercadopago.com`. The page only accepts the completion message
-/// from Mercado Pago origins, so a challenge anywhere else could never finish; it is refused
-/// up front instead of leaving the buyer on a page that never moves on.
-fn mercadopago_challenge_url(external_resource_url: &str) -> Option<url::Url> {
+/// a domain host (not an IP address), and no userinfo.
+///
+/// Any domain, not only `mercadopago.com`: in production the challenge is the issuer's ACS, on
+/// the bank's or the card network's domain (Mercado Pago's 3DS guide shows
+/// `https://acs-public.tp.mastercard.com/...`). Only sandbox challenges are on
+/// `api.mercadopago.com`. Restricting the host to Mercado Pago refused every real challenge:
+/// two guests on 2026-12-02 could not pay, and the payments expired as
+/// `cc_rejected_3ds_challenge`. The completion message is still only accepted from Mercado
+/// Pago origins; if it never comes from one, the fallback link takes the buyer on.
+fn challenge_url(external_resource_url: &str) -> Option<url::Url> {
     let parsed = url::Url::parse(external_resource_url).ok()?;
-    let on_mercadopago = match parsed.host() {
-        Some(url::Host::Domain(host)) => {
-            let host = host.to_ascii_lowercase();
-            host == MERCADOPAGO_CHALLENGE_DOMAIN
-                || host.ends_with(&format!(".{MERCADOPAGO_CHALLENGE_DOMAIN}"))
-        }
-        _ => false,
-    };
     (parsed.scheme() == "https"
+        && matches!(parsed.host(), Some(url::Host::Domain(_)))
         && parsed.username().is_empty()
-        && parsed.password().is_none()
-        && on_mercadopago)
-        .then_some(parsed)
+        && parsed.password().is_none())
+    .then_some(parsed)
+}
+
+/// The challenge URL and request, or which part of `three_ds_info` is unusable. The reason is
+/// stored with the failed attempt and outlives the router's logs, so it names the part and
+/// never echoes a value Mercado Pago sent.
+fn usable_challenge(
+    three_ds_info: Option<&MercadopagoThreeDsInfo>,
+) -> Result<(url::Url, &Secret<String>), &'static str> {
+    // The lenient parse reads a three_ds_info with a field of the wrong type as absent, so
+    // this reason covers both.
+    let three_ds_info = three_ds_info.ok_or("three_ds_info missing or in an unexpected shape")?;
+    let url = three_ds_info
+        .external_resource_url
+        .as_deref()
+        .and_then(challenge_url)
+        .ok_or("external_resource_url is not an https URL on a domain without credentials")?;
+    let creq = three_ds_info
+        .creq
+        .as_ref()
+        .filter(|creq| !creq.peek().trim().is_empty())
+        .ok_or("no creq")?;
+    Ok((url, creq))
 }
 
 /// Delay between the `COMPLETE` message and the status query: MP's payment status lags the
@@ -1840,39 +1857,29 @@ fn build_challenge_authorize_response(
 > {
     let connector_transaction_id = payment.id.to_string();
 
-    let challenge = three_ds_info.and_then(|three_ds_info| {
-        // Only ever POST the challenge request to Mercado Pago over https, and never an
-        // empty challenge request.
-        let url = three_ds_info
-            .external_resource_url
-            .as_deref()
-            .and_then(mercadopago_challenge_url)?;
-        let creq = three_ds_info
-            .creq
-            .as_ref()
-            .filter(|creq| !creq.peek().trim().is_empty())?;
-        Some((url, creq))
-    });
-
-    let Some((external_resource_url, creq)) = challenge else {
-        let message = "Mercado Pago returned an unusable 3DS challenge (no three_ds_info, an empty creq, or an external_resource_url that is not https on mercadopago.com)".to_string();
-        return Ok(RouterData {
-            status: enums::AttemptStatus::Failure,
-            response: Err(ErrorResponse {
-                code: "invalid_3ds_challenge".to_string(),
-                message: message.clone(),
-                reason: Some(message),
-                status_code: http_code,
-                attempt_status: Some(enums::AttemptStatus::Failure),
-                connector_transaction_id: Some(connector_transaction_id),
-                connector_metadata: None,
-                network_advice_code: None,
-                network_decline_code: None,
-                network_error_message: None,
-                connector_response_reference_id: None,
-            }),
-            ..data
-        });
+    // Only ever POST the challenge request over https, and never an empty challenge request.
+    let (external_resource_url, creq) = match usable_challenge(three_ds_info) {
+        Ok(challenge) => challenge,
+        Err(unusable) => {
+            let message = format!("Mercado Pago returned an unusable 3DS challenge: {unusable}");
+            return Ok(RouterData {
+                status: enums::AttemptStatus::Failure,
+                response: Err(ErrorResponse {
+                    code: "invalid_3ds_challenge".to_string(),
+                    message: message.clone(),
+                    reason: Some(message),
+                    status_code: http_code,
+                    attempt_status: Some(enums::AttemptStatus::Failure),
+                    connector_transaction_id: Some(connector_transaction_id),
+                    connector_metadata: None,
+                    network_advice_code: None,
+                    network_decline_code: None,
+                    network_error_message: None,
+                    connector_response_reference_id: None,
+                }),
+                ..data
+            });
+        }
     };
 
     let complete_authorize_url = data.request.get_complete_authorize_url()?;
@@ -4630,12 +4637,17 @@ mod tests {
         "https://router.example.com/\\\";window.__pwned=10;//",
     ];
 
-    /// Challenge URLs on Mercado Pago (the only ones that render) carrying hostile characters.
-    const HOSTILE_HTTPS_URLS: [&str; 4] = [
+    /// Challenge URLs that render (https, on a domain, no userinfo) carrying hostile characters,
+    /// on Mercado Pago and on an issuer's ACS.
+    const HOSTILE_HTTPS_URLS: [&str; 8] = [
         "https://api.mercadopago.com/cardholder_authenticator/v2/prod/browser-challenges",
         "https://api.mercadopago.com/x\"><script>window.__pwned=11</script>",
         "https://api.mercadopago.com/x' onload='window.__pwned=12",
         "https://www.mercadopago.com/x?a=1&b=<b>`",
+        "https://acs-public.tp.mastercard.com/api/v1/browser_challenges",
+        "https://acs.example.com/x\"><script>window.__pwned=11</script>",
+        "https://acs.example.com/x' onload='window.__pwned=12",
+        "https://acs.example.com/x?a=1&b=<b>`",
     ];
 
     #[test]
@@ -4737,7 +4749,7 @@ mod tests {
     const UNUSABLE_CHALLENGE: &str = "Failure code=invalid_3ds_challenge";
 
     #[test]
-    fn only_https_mercado_pago_challenge_urls_render() {
+    fn only_https_challenge_urls_on_a_domain_render() {
         let creq = "eyJjcmVxIjoxfQ";
         let must_fail = [
             "http://api.mercadopago.com/cardholder_authenticator/v2/prod/browser-challenges",
@@ -4754,19 +4766,12 @@ mod tests {
             "vbscript:msgbox(1)",
             "blob:https://api.mercadopago.com/1",
             "https://",
-            // https, but not on Mercado Pago (or with userinfo).
-            "https:\\\\evil.example.com\\x",
-            "https://evil.example.com/x",
-            "https://api.mercadopago.com.evil.example/x",
-            "https://evilmercadopago.com/x",
+            // https, but with userinfo or on an IP address instead of a domain.
             "https://user:pw@evil.example/x",
             "https://user:pw@api.mercadopago.com/x",
             "https://user@api.mercadopago.com/x",
             "https://127.0.0.1/x",
             "https://[::1]/x",
-            "https://acs.example.com/x\"><script>window.__pwned=11</script>",
-            "https://acs.example.com/x' onload='window.__pwned=12",
-            "https://acs.example.com/x?a=1&b=<b>`",
         ];
         for url in must_fail {
             assert_eq!(
@@ -4799,6 +4804,21 @@ mod tests {
                 "https://www.mercadopago.com/x?a=1",
                 "https://www.mercadopago.com/x?a=1",
             ),
+            // In production the challenge is the issuer's ACS, on the bank's or the card
+            // network's domain: Mercado Pago's 3DS guide shows a Mastercard ACS URL.
+            (
+                "https://acs-public.tp.mastercard.com/api/v1/browser_challenges",
+                "https://acs-public.tp.mastercard.com/api/v1/browser_challenges",
+            ),
+            ("https://evil.example.com/x", "https://evil.example.com/x"),
+            (
+                "https://api.mercadopago.com.evil.example/x",
+                "https://api.mercadopago.com.evil.example/x",
+            ),
+            (
+                "https:\\\\evil.example.com\\x",
+                "https://evil.example.com/x",
+            ),
         ];
         for (url, action) in must_render {
             assert_eq!(
@@ -4810,7 +4830,7 @@ mod tests {
     }
 
     #[test]
-    fn hostile_mercado_pago_challenge_urls_render_a_sound_page() {
+    fn hostile_challenge_urls_render_a_sound_page() {
         let creq = "eyJjcmVxIjoxfQ";
         for url in HOSTILE_HTTPS_URLS {
             let handled = handle_challenge(json!({"external_resource_url": url, "creq": creq}))
@@ -4901,5 +4921,67 @@ mod tests {
             challenge_outcome(json!({"external_resource_url": CHALLENGE_URL, "creq": " abc "})),
             format!("AuthenticationPending RENDERED action={CHALLENGE_URL}")
         );
+    }
+
+    #[test]
+    fn an_unusable_challenge_says_which_part_was_unusable() {
+        // The message is stored with the failed attempt and outlives the router's logs, so
+        // it is how a production failure gets diagnosed. It names the part and echoes none
+        // of the values Mercado Pago sent.
+        fn message(three_ds_info: serde_json::Value) -> String {
+            handle_challenge(three_ds_info)
+                .expect("the challenge is handled")
+                .response
+                .expect_err("an unusable challenge fails the attempt")
+                .message
+        }
+        let creq = "eyJjcmVxIjoxfQ";
+        // The lenient parse drops a three_ds_info with a field of the wrong type whole, so
+        // the message cannot tell an absent one from one in an unexpected shape.
+        for three_ds_info in [
+            serde_json::Value::Null,
+            json!("x"),
+            json!(5),
+            json!({"external_resource_url": CHALLENGE_URL, "creq": 7}),
+            json!({"external_resource_url": 5, "creq": creq}),
+        ] {
+            assert_eq!(
+                message(three_ds_info.clone()),
+                "Mercado Pago returned an unusable 3DS challenge: three_ds_info missing or in an unexpected shape",
+                "{three_ds_info}"
+            );
+        }
+        for three_ds_info in [
+            // serde reads a struct from a sequence too: `[]` is a three_ds_info with no fields.
+            json!([]),
+            json!({"creq": creq}),
+            json!({"external_resource_url": "http://acs.example.com/x", "creq": creq}),
+            json!({"external_resource_url": "https://user:pw@acs.example.com/x", "creq": creq}),
+            json!({"external_resource_url": "https://127.0.0.1/x", "creq": creq}),
+        ] {
+            assert_eq!(
+                message(three_ds_info.clone()),
+                "Mercado Pago returned an unusable 3DS challenge: external_resource_url is not an https URL on a domain without credentials",
+                "{three_ds_info}"
+            );
+        }
+        for three_ds_info in [
+            json!({"external_resource_url": CHALLENGE_URL}),
+            json!({"external_resource_url": CHALLENGE_URL, "creq": null}),
+            json!({"external_resource_url": CHALLENGE_URL, "creq": " "}),
+        ] {
+            assert_eq!(
+                message(three_ds_info.clone()),
+                "Mercado Pago returned an unusable 3DS challenge: no creq",
+                "{three_ds_info}"
+            );
+        }
+        let leaked = message(json!({
+            "external_resource_url": "http://user:hunter2@acs.example.com/4111111111111111",
+            "creq": creq
+        }));
+        for value in ["hunter2", "4111111111111111", "acs.example.com", creq] {
+            assert!(!leaked.contains(value), "{value} leaked into {leaked:?}");
+        }
     }
 }
