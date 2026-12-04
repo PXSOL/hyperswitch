@@ -271,10 +271,10 @@ fn extract_dynamic_merchant_name(source: Option<&serde_json::Value>) -> Option<S
     .as_str()
     .map(str::trim)
     .filter(|s| !s.is_empty())
-    // Fiserv caps `dynamicMerchantName` around 25 characters (the exact limit varies by
-    // acquirer/brand and is truncated downstream); truncate defensively so an over-long value
-    // isn't rejected. `chars()` keeps the truncation on a UTF-8 boundary.
-    .map(|s| s.chars().take(25).collect::<String>())
+    // Fiserv production support confirmed a 22-character maximum for `dynamicMerchantName`;
+    // truncate so an over-long value isn't rejected. `chars()` keeps the truncation on a UTF-8
+    // boundary.
+    .map(|s| s.chars().take(22).collect::<String>())
 }
 
 /// Extracts the `three_ds_data_only` opt-in flag (JSON bool or bool-ish string), mirroring
@@ -2950,12 +2950,19 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_merchant_name_truncated_to_25_chars() {
+    fn dynamic_merchant_name_truncated_to_22_chars() {
         let metadata = serde_json::json!({ "dynamic_merchant_name": "PXSOL_SUPER_LONG_STORE_NAME_1234567890" });
         let meta = FiservemeaMetadataObject::from_sources(Some(&metadata), None);
         let name = meta.dynamic_merchant_name.expect("should extract");
-        assert_eq!(name.chars().count(), 25);
-        assert!(name.starts_with("PXSOL_SUPER_LONG_STORE_NA"));
+        assert_eq!(name, "PXSOL_SUPER_LONG_STORE");
+    }
+
+    #[test]
+    fn dynamic_merchant_name_of_22_chars_is_kept_whole() {
+        let metadata = serde_json::json!({ "dynamic_merchant_name": "PXSOL*Hotel Yellow Pla" });
+        let meta = FiservemeaMetadataObject::from_sources(Some(&metadata), None);
+        let name = meta.dynamic_merchant_name.expect("should extract");
+        assert_eq!(name, "PXSOL*Hotel Yellow Pla");
     }
 
     #[test]
