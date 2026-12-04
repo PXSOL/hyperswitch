@@ -9,8 +9,9 @@ use common_utils::{
 use hyperswitch_domain_models::{
     payment_method_data::{PaymentMethodData, WalletData},
     router_data::{
-        ConnectorAuthType, ConnectorReportedActivity, ConnectorReportedDispute,
-        ConnectorReportedRefund, ErrorResponse, RouterData,
+        AdditionalPaymentMethodConnectorResponse, ConnectorAuthType, ConnectorReportedActivity,
+        ConnectorReportedDispute, ConnectorReportedRefund, ConnectorResponseData, ErrorResponse,
+        RouterData,
     },
     router_flow_types::{
         payments::{Authorize, PaymentMethodToken},
@@ -1392,7 +1393,7 @@ pub struct MercadopagoPaymentsResponse {
     #[serde(default, deserialize_with = "deserialize_lenient")]
     pub three_ds_info: Option<MercadopagoThreeDsInfo>,
     /// Undocumented: only read for `data.threeds` (CHALLENGE / AUTHENTICATED /
-    /// NOT_AUTHENTICATED), kept for diagnostics. A bad shape never fails the parse.
+    /// NOT_AUTHENTICATED), reported by `three_ds_outcome`. A bad shape never fails the parse.
     #[serde(default, deserialize_with = "deserialize_lenient")]
     pub payment_method: Option<MercadopagoPaymentMethodInfo>,
 }
@@ -1416,6 +1417,55 @@ pub struct MercadopagoPaymentMethodInfo {
 pub struct MercadopagoPaymentMethodData {
     #[serde(default)]
     pub threeds: Option<String>,
+}
+
+/// Longest `threeds` value reported as sent. Mercado Pago's values are short upper-case words.
+const MAX_THREE_DS_OUTCOME_LEN: usize = 32;
+
+/// The 3DS outcome Mercado Pago reports in `payment_method.data.threeds`, as card
+/// authentication data. The router stores it on the attempt and returns it with the payment, so
+/// the caller can tell a frictionless authentication from a challenge and from a payment charged
+/// without 3DS. Mercado Pago's sync responses are the only other place this outcome exists, and
+/// reading them needs the seller's token.
+///
+/// Only a short word of letters and underscores is reported as sent; anything else is reported
+/// as `unrecognized`, so free text from the response is never stored. Every other card field is
+/// left empty: the router keeps the values it already holds for them.
+fn three_ds_outcome(payment: &MercadopagoPaymentsResponse) -> Option<ConnectorResponseData> {
+    let threeds = payment
+        .payment_method
+        .as_ref()?
+        .data
+        .as_ref()?
+        .threeds
+        .as_deref()?
+        .trim();
+    if threeds.is_empty() {
+        return None;
+    }
+    let reported = if threeds.len() <= MAX_THREE_DS_OUTCOME_LEN
+        && threeds.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        threeds
+    } else {
+        "unrecognized"
+    };
+    Some(ConnectorResponseData::with_additional_payment_method_data(
+        AdditionalPaymentMethodConnectorResponse::Card {
+            authentication_data: Some(serde_json::json!({ "threeds": reported })),
+            payment_checks: None,
+            card_network: None,
+            domestic_network: None,
+            auth_code: None,
+            processor_card_network: None,
+            card_subtype: None,
+            card_segment_type: None,
+            funding_source: None,
+            card_type: None,
+            issuer_name: None,
+            issuer_country: None,
+        },
+    ))
 }
 
 /// `status_detail` of a payment that is waiting for the buyer to finish the 3DS challenge.
@@ -1685,6 +1735,8 @@ fn payment_to_router_data<F, T>(
 ) -> Result<RouterData<F, T, PaymentsResponseData>, error_stack::Report<errors::ConnectorError>> {
     let connector_transaction_id = item.response.id.to_string();
     let status = item.response.attempt_status();
+    let connector_response =
+        three_ds_outcome(&item.response).or(item.data.connector_response.clone());
 
     let response = if status == enums::AttemptStatus::Failure {
         let error_code = item
@@ -1729,6 +1781,7 @@ fn payment_to_router_data<F, T>(
     Ok(RouterData {
         status,
         response,
+        connector_response,
         ..item.data
     })
 }
@@ -1911,6 +1964,7 @@ fn build_challenge_authorize_response(
             payment_account_reference: None,
             authentication_data: None,
         }),
+        connector_response: three_ds_outcome(payment).or(data.connector_response.clone()),
         ..data
     })
 }
@@ -4482,6 +4536,106 @@ mod tests {
             rejected.response.unwrap_err().code,
             "cc_rejected_3ds_challenge"
         );
+    }
+
+    /// The 3DS outcome the connector hands the router to store as the card's authentication data.
+    fn reported_three_ds(
+        connector_response: Option<ConnectorResponseData>,
+    ) -> Option<serde_json::Value> {
+        match connector_response?.additional_payment_method_data? {
+            AdditionalPaymentMethodConnectorResponse::Card {
+                authentication_data,
+                ..
+            } => authentication_data,
+            other => panic!("expected card data, got {other:?}"),
+        }
+    }
+
+    fn psync_with(json: &str) -> RouterData<PSync, PaymentsSyncData, PaymentsResponseData> {
+        RouterData::try_from(ResponseRouterData {
+            response: MercadopagoPSyncResponse::Payment(Box::new(
+                serde_json::from_str(json).unwrap(),
+            )),
+            data: psync_router_data(),
+            http_code: 200,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn the_3ds_outcome_is_reported_on_every_payment_response() {
+        let frictionless = authorize_with(
+            r#"{"id":1,"status":"approved","status_detail":"accredited",
+                "payment_method":{"data":{"threeds":"AUTHENTICATED"}}}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            reported_three_ds(frictionless.connector_response),
+            Some(json!({"threeds": "AUTHENTICATED"}))
+        );
+
+        let challenge = authorize_with(CHALLENGE_PAYMENT_JSON, Some(COMPLETE_URL)).unwrap();
+        assert_eq!(
+            reported_three_ds(challenge.connector_response),
+            Some(json!({"threeds": "CHALLENGE"}))
+        );
+
+        let failed = complete_authorize_with(
+            r#"{"id":1,"status":"rejected","status_detail":"cc_rejected_3ds_challenge",
+                "payment_method":{"data":{"threeds":"NOT_AUTHENTICATED"}}}"#,
+        );
+        assert_eq!(
+            reported_three_ds(failed.connector_response),
+            Some(json!({"threeds": "NOT_AUTHENTICATED"}))
+        );
+
+        let synced = psync_with(
+            r#"{"id":1,"status":"approved","payment_method":{"data":{"threeds":"AUTHENTICATED"}}}"#,
+        );
+        assert_eq!(
+            reported_three_ds(synced.connector_response),
+            Some(json!({"threeds": "AUTHENTICATED"}))
+        );
+    }
+
+    #[test]
+    fn a_payment_without_a_3ds_outcome_reports_none() {
+        for json in [
+            r#"{"id":1,"status":"approved"}"#,
+            r#"{"id":1,"status":"approved","payment_method":{"id":"visa"}}"#,
+            r#"{"id":1,"status":"approved","payment_method":{"data":{}}}"#,
+            r#"{"id":1,"status":"approved","payment_method":{"data":{"threeds":null}}}"#,
+            r#"{"id":1,"status":"approved","payment_method":{"data":{"threeds":"  "}}}"#,
+        ] {
+            assert!(psync_with(json).connector_response.is_none(), "{json}");
+        }
+    }
+
+    #[test]
+    fn an_unexpected_3ds_outcome_is_reported_without_its_value() {
+        let too_long = "A".repeat(33);
+        for value in [
+            "4111111111111111",
+            "payer@example.com",
+            "APP_USR-123-secret",
+            "AUTHENTICATED<script>",
+            too_long.as_str(),
+        ] {
+            let json = json!({"id": 1, "status": "approved",
+                "payment_method": {"data": {"threeds": value}}})
+            .to_string();
+            let connector_response = psync_with(&json).connector_response;
+            assert!(
+                !format!("{connector_response:?}").contains(value),
+                "{value}"
+            );
+            assert_eq!(
+                reported_three_ds(connector_response),
+                Some(json!({"threeds": "unrecognized"})),
+                "{value}"
+            );
+        }
     }
 
     #[test]
