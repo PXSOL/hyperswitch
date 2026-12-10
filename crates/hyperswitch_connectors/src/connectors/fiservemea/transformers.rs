@@ -230,7 +230,13 @@ fn lookup_field<'a>(
 /// Returns `None` (rather than failing) when the field is absent or not parseable as an
 /// integer, so one malformed field never takes down the others.
 fn extract_installments(source: Option<&serde_json::Value>) -> Option<i32> {
-    let value = lookup_field(source, &["installments", "number_of_installments"])?;
+    lookup_field(source, &["installments", "number_of_installments"])
+        .and_then(parse_installment_count)
+}
+
+/// Reads an installment count given as a JSON number (`6`) or a numeric string (`"6"`).
+/// `None` for anything else.
+fn parse_installment_count(value: &serde_json::Value) -> Option<i32> {
     value
         .as_i64()
         .or_else(|| value.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
@@ -2067,6 +2073,11 @@ pub struct FiservemeaPaymentsResponse {
     // Present only on the frictionless/challenge terminal 3DS responses (§10.1.4.b/§10.1.5.e).
     // Parsed purely for observability (see `FiservemeaSecure3dResponse`); does not drive status.
     secure3d_response: Option<FiservemeaSecure3dResponse>,
+    /// Installments the gateway applied to the order. Never part of a transaction body: the
+    /// PSync copies it from the root of the `orderResponse` (see
+    /// `FiservemeaOrderResponse::number_of_installments`).
+    #[serde(skip)]
+    order_number_of_installments: Option<i32>,
 }
 
 impl FiservemeaPaymentsResponse {
@@ -2100,7 +2111,20 @@ pub struct FiservemeaOrderResponse {
     client_request_id: Option<String>,
     api_trace_id: Option<String>,
     order_id: Option<String>,
+    /// The sale response does not echo the installments; the order inquiry does, here at the
+    /// root and not inside `transactions` (verified in production on 2026-12-03,
+    /// PX-1796314287-01-pilot-onthego: `numberOfInstallments: 3`). Kept raw so a value in an
+    /// unexpected shape is ignored instead of failing the whole sync.
+    number_of_installments: Option<serde_json::Value>,
     transactions: Vec<FiservemeaPaymentsResponse>,
+}
+
+impl FiservemeaOrderResponse {
+    fn installment_count(&self) -> Option<i32> {
+        self.number_of_installments
+            .as_ref()
+            .and_then(parse_installment_count)
+    }
 }
 
 /// Respuesta del PSync, que según por dónde se haya consultado llega con una forma u otra.
@@ -2152,13 +2176,22 @@ impl FiservemeaSyncResponse {
                         "fiservemea orderResponse carries multiple transactions; syncing with the first (primary) one"
                     );
                 }
-                order.transactions.into_iter().next().ok_or_else(|| {
-                    // Una orden sin transacciones no permite decidir ningún estado: es
-                    // preferible que el PSync falle a inventar un `Pending` o un `Failure`.
-                    error_stack::Report::new(errors::ConnectorError::MissingRequiredField {
-                        field_name: "transactions".into(),
+                let installments = order.installment_count();
+                order
+                    .transactions
+                    .into_iter()
+                    .next()
+                    .map(|mut primary| {
+                        primary.order_number_of_installments = installments;
+                        primary
                     })
-                })
+                    .ok_or_else(|| {
+                        // Una orden sin transacciones no permite decidir ningún estado: es
+                        // preferible que el PSync falle a inventar un `Pending` o un `Failure`.
+                        error_stack::Report::new(errors::ConnectorError::MissingRequiredField {
+                            field_name: "transactions".into(),
+                        })
+                    })
             }
         }
     }
@@ -2302,9 +2335,13 @@ impl FiservemeaSyncResponse {
         ),
         error_stack::Report<errors::ConnectorError>,
     > {
-        let (order_id, mut transactions) = match self {
+        let (order_id, installments, mut transactions) = match self {
             Self::Transaction(transaction) => return Ok((*transaction, None)),
-            Self::Order(order) => (order.order_id, order.transactions),
+            Self::Order(order) => (
+                order.order_id.clone(),
+                order.installment_count(),
+                order.transactions,
+            ),
         };
         let matched_position = attempt_connector_transaction_id.and_then(|id| {
             transactions
@@ -2330,6 +2367,7 @@ impl FiservemeaSyncResponse {
             ));
         }
         let mut primary = transactions.remove(attempt_position);
+        primary.order_number_of_installments = installments;
         let sale_is_voided = matches!(
             primary.transaction_type,
             Some(FiservemeaTransactionType::Sale | FiservemeaTransactionType::Postauth)
@@ -2395,6 +2433,8 @@ pub fn finish_settled_sync<F, T>(
 /// Key under which the raw `approvalCode` is stored in `connector_metadata`. It is kept for
 /// support and is not part of the receipt the payment response exposes.
 const APPROVAL_CODE_KEY: &str = "approval_code";
+/// Installments the gateway confirmed for the order (order inquiry only), kept for support.
+const NUMBER_OF_INSTALLMENTS_KEY: &str = "number_of_installments";
 
 /// Authorization code of an approved transaction. The `approvalCode` (`Y:<code>:...`) keeps the
 /// code as the issuer sent it, with its leading zeros, while `processor.authorizationCode` can
@@ -2546,7 +2586,15 @@ impl<F, T> TryFrom<ResponseRouterData<F, FiservemeaPaymentsResponse, T, Payments
             );
             utils::merge_string_entries_into_metadata(
                 with_receipt,
-                vec![(APPROVAL_CODE_KEY, item.response.approval_code.clone())],
+                vec![
+                    (APPROVAL_CODE_KEY, item.response.approval_code.clone()),
+                    (
+                        NUMBER_OF_INSTALLMENTS_KEY,
+                        item.response
+                            .order_number_of_installments
+                            .map(|count| count.to_string()),
+                    ),
+                ],
             )
         } else {
             connector_metadata
@@ -6277,6 +6325,92 @@ mod tests {
         data.connector_response
             .as_ref()
             .and_then(|response| response.get_reported_activity())
+    }
+
+    /// The order with its root `numberOfInstallments` set to `value` (`None` leaves it out).
+    fn order_with_installments(value: Option<serde_json::Value>) -> serde_json::Value {
+        let mut raw = order_of(vec![settled_sale()]);
+        if let Some(value) = value {
+            raw["numberOfInstallments"] = value;
+        }
+        raw
+    }
+
+    /// PSync path of an attempt that is not settled yet, same as `handle_response`.
+    fn unsettled_psync(raw: serde_json::Value) -> RouterData<(), (), PaymentsResponseData> {
+        let sync: FiservemeaSyncResponse = serde_json::from_value(raw).unwrap();
+        RouterData::try_from(ResponseRouterData {
+            response: sync.into_transaction().unwrap(),
+            data: cert_router_data::<(), (), PaymentsResponseData>(
+                CERT_STORE_AR,
+                "PX-1786053427-07-void",
+                (),
+            ),
+            http_code: 200,
+        })
+        .unwrap()
+    }
+
+    /// Production pilot, 2026-12-03, PX-1796314287-01-pilot-onthego: the sale response does not
+    /// echo the installments; the order inquiry carries `numberOfInstallments: 3` at the root of
+    /// `orderResponse`, outside `transactions`. Both PSync paths record it.
+    #[test]
+    fn order_sync_records_the_installments_the_gateway_applied() {
+        let raw = order_with_installments(Some(serde_json::json!(3)));
+
+        let unsettled = unsettled_psync(raw.clone());
+        assert_eq!(unsettled.status, common_enums::AttemptStatus::Charged);
+        assert_eq!(
+            metadata_of(&unsettled).unwrap()["number_of_installments"],
+            "3"
+        );
+
+        let settled = settled_psync(raw, common_enums::AttemptStatus::Charged, SETTLED_SALE_ID);
+        assert_eq!(settled.status, common_enums::AttemptStatus::Charged);
+        assert_eq!(
+            metadata_of(&settled).unwrap()["number_of_installments"],
+            "3"
+        );
+    }
+
+    #[test]
+    fn order_sync_accepts_the_installments_as_a_numeric_string() {
+        let data = unsettled_psync(order_with_installments(Some(serde_json::json!("6"))));
+        assert_eq!(metadata_of(&data).unwrap()["number_of_installments"], "6");
+    }
+
+    /// Previous behavior: an order without the field, or with a value that is not a count,
+    /// syncs exactly as before and records nothing. An odd value never fails the sync.
+    #[test]
+    fn order_sync_without_a_usable_installment_count_records_nothing() {
+        for value in [
+            None,
+            Some(serde_json::json!("x")),
+            Some(serde_json::json!({})),
+        ] {
+            let data = unsettled_psync(order_with_installments(value.clone()));
+            assert_eq!(
+                data.status,
+                common_enums::AttemptStatus::Charged,
+                "{value:?}"
+            );
+            let metadata = metadata_of(&data).unwrap();
+            assert!(
+                metadata.get("number_of_installments").is_none(),
+                "{value:?}"
+            );
+            assert_eq!(metadata["approval_code"], settled_sale()["approvalCode"]);
+        }
+    }
+
+    /// A transaction inquiry (`transactionResponse`) has no order root, so nothing is recorded.
+    #[test]
+    fn transaction_sync_records_no_installments() {
+        let data = converted(real_cert_approved_sale());
+        assert!(metadata_of(&data)
+            .unwrap()
+            .get("number_of_installments")
+            .is_none());
     }
 
     fn resource_id_of(data: &RouterData<(), (), PaymentsResponseData>) -> Option<String> {
