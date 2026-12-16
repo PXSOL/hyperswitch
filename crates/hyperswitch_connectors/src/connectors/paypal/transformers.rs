@@ -4818,7 +4818,10 @@ pub enum DisputeStatus {
 
 #[derive(Deserialize, Debug, Serialize)]
 pub struct DisputeOutcome {
-    pub outcome_code: OutcomeCode,
+    /// Optional in PayPal's `dispute_outcome` definition, so a resolved dispute without it
+    /// still parses (and is not processed, see [`PaypalDisputeEventResource::resolved_event`]).
+    #[serde(default)]
+    pub outcome_code: Option<OutcomeCode>,
 }
 
 #[derive(Deserialize, Debug, Serialize)]
@@ -4828,8 +4831,13 @@ pub enum OutcomeCode {
     ResolvedSellerFavour,
     ResolvedWithPayout,
     CanceledByBuyer,
+    // `rename_all` would turn these all-caps names into `A_C_C_E_P_T_E_D` and so on, which
+    // PayPal never sends.
+    #[serde(rename = "ACCEPTED")]
     ACCEPTED,
+    #[serde(rename = "DENIED")]
     DENIED,
+    #[serde(rename = "NONE")]
     NONE,
     #[serde(other)]
     Unknown,
@@ -4947,9 +4955,62 @@ pub struct PaypalWebooksEventType {
     pub event_type: PaypalWebhookEventType,
 }
 
+/// A dispute webhook as far as its event type needs it. PayPal sends the dispute as the
+/// `resource`, so its status is `resource.status` and a resolved dispute's outcome is
+/// `resource.dispute_outcome.outcome_code`. The other dispute fields are not required here:
+/// `get_dispute_details` validates them.
+#[derive(Deserialize, Debug)]
+pub struct PaypalDisputeEventBody {
+    pub resource: PaypalDisputeEventResource,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct PaypalDisputeEventResource {
+    #[serde(default)]
+    pub status: Option<DisputeStatus>,
+    #[serde(default)]
+    pub dispute_outcome: Option<DisputeOutcome>,
+}
+
+impl PaypalDisputeEventResource {
+    /// The event of a resolved dispute, by its outcome code. Without an outcome there is no
+    /// won/lost to record, so the webhook is acknowledged and not processed.
+    pub fn resolved_event(self) -> IncomingWebhookEvent {
+        self.dispute_outcome
+            .and_then(|outcome| outcome.outcome_code)
+            .map_or(
+                IncomingWebhookEvent::EventNotSupported,
+                IncomingWebhookEvent::from,
+            )
+    }
+
+    /// The event of a `CUSTOMER.DISPUTE.UPDATED` webhook, by the dispute's status
+    /// (https://developer.paypal.com/docs/api/customer-disputes/v1/, `status`).
+    ///
+    /// Every status before `RESOLVED` is an open dispute. `UNDER_REVIEW` is not mapped to
+    /// challenged on purpose: PayPal moves a dispute from `UNDER_REVIEW` back to
+    /// `WAITING_FOR_SELLER_RESPONSE` or `WAITING_FOR_BUYER_RESPONSE` when it asks for more
+    /// evidence (see the `require-evidence` endpoint in the same reference), and core rejects
+    /// challenged -> opened within a stage, which would fail that webhook on every retry. The
+    /// PayPal status is still recorded as the dispute's `connector_status`.
+    pub fn updated_event(self) -> IncomingWebhookEvent {
+        match self.status {
+            Some(
+                DisputeStatus::Open
+                | DisputeStatus::WaitingForBuyerResponse
+                | DisputeStatus::WaitingForSellerResponse
+                | DisputeStatus::UnderReview
+                | DisputeStatus::Other,
+            ) => IncomingWebhookEvent::DisputeOpened,
+            Some(DisputeStatus::Resolved) => self.resolved_event(),
+            Some(DisputeStatus::Unknown) | None => IncomingWebhookEvent::EventNotSupported,
+        }
+    }
+}
+
 pub(crate) fn get_payapl_webhooks_event(
     event: PaypalWebhookEventType,
-    outcome: Option<OutcomeCode>,
+    dispute: Option<PaypalDisputeEventResource>,
 ) -> IncomingWebhookEvent {
     match event {
         PaypalWebhookEventType::PaymentCaptureCompleted
@@ -4964,19 +5025,21 @@ pub(crate) fn get_payapl_webhooks_event(
             IncomingWebhookEvent::PaymentIntentFailure
         }
         PaypalWebhookEventType::PaymentCaptureRefunded => IncomingWebhookEvent::RefundSuccess,
-        PaypalWebhookEventType::CustomerDisputeCreated => IncomingWebhookEvent::DisputeOpened,
-        PaypalWebhookEventType::RiskDisputeCreated => IncomingWebhookEvent::DisputeAccepted,
-        PaypalWebhookEventType::CustomerDisputeResolved => {
-            if let Some(outcome_code) = outcome {
-                IncomingWebhookEvent::from(outcome_code)
-            } else {
-                IncomingWebhookEvent::EventNotSupported
-            }
-        }
+        // A risk dispute is a new dispute (e.g. an unauthorised transaction), not one the
+        // merchant accepted.
+        PaypalWebhookEventType::CustomerDisputeCreated
+        | PaypalWebhookEventType::RiskDisputeCreated => IncomingWebhookEvent::DisputeOpened,
+        PaypalWebhookEventType::CustomerDisputeResolved => dispute.map_or(
+            IncomingWebhookEvent::EventNotSupported,
+            PaypalDisputeEventResource::resolved_event,
+        ),
+        PaypalWebhookEventType::CustomerDisputedUpdated => dispute.map_or(
+            IncomingWebhookEvent::EventNotSupported,
+            PaypalDisputeEventResource::updated_event,
+        ),
         PaypalWebhookEventType::PaymentAuthorizationCreated
         | PaypalWebhookEventType::PaymentAuthorizationVoided
         | PaypalWebhookEventType::CheckoutOrderApproved
-        | PaypalWebhookEventType::CustomerDisputedUpdated
         | PaypalWebhookEventType::Unknown => IncomingWebhookEvent::EventNotSupported,
         #[cfg(feature = "payouts")]
         PaypalWebhookEventType::PayoutsBatchSuccess
@@ -4998,15 +5061,22 @@ pub(crate) fn get_payapl_webhooks_event(
     }
 }
 
+/// A resolved dispute's outcome, per the `dispute_outcome_code` definition in
+/// https://developer.paypal.com/docs/api/customer-disputes/v1/.
 impl From<OutcomeCode> for IncomingWebhookEvent {
     fn from(outcome_code: OutcomeCode) -> Self {
         match outcome_code {
-            OutcomeCode::ResolvedBuyerFavour => Self::DisputeLost,
-            OutcomeCode::ResolvedSellerFavour => Self::DisputeWon,
+            // `ACCEPTED` and `DENIED` are deprecated since v1.8 in favour of
+            // `RESOLVED_BUYER_FAVOUR` and `RESOLVED_SELLER_FAVOUR` respectively.
+            OutcomeCode::ResolvedBuyerFavour | OutcomeCode::ACCEPTED => Self::DisputeLost,
+            OutcomeCode::ResolvedSellerFavour | OutcomeCode::DENIED => Self::DisputeWon,
             OutcomeCode::CanceledByBuyer => Self::DisputeCancelled,
-            OutcomeCode::ACCEPTED => Self::DisputeAccepted,
-            OutcomeCode::DENIED => Self::DisputeCancelled,
+            // Closed without a decision because another dispute was opened for the same
+            // transaction.
             OutcomeCode::NONE => Self::DisputeCancelled,
+            // "PayPal provided the merchant or customer with protection and the case is
+            // resolved": the docs do not say which party PayPal paid, so neither won nor lost
+            // can be derived. The dispute keeps its last status.
             OutcomeCode::ResolvedWithPayout | OutcomeCode::Unknown => Self::EventNotSupported,
         }
     }

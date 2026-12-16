@@ -2748,17 +2748,19 @@ impl IncomingWebhook for Paypal {
         {
             return Ok(api_models::webhooks::IncomingWebhookEvent::PaymentIntentProcessing);
         }
-        let outcome = match payload.event_type {
-            PaypalWebhookEventType::CustomerDisputeResolved => Some(
+        // A resolved or updated dispute takes its event from the dispute itself, which PayPal
+        // sends as the `resource` (outcome at `resource.dispute_outcome.outcome_code`).
+        let dispute = match payload.event_type {
+            PaypalWebhookEventType::CustomerDisputeResolved
+            | PaypalWebhookEventType::CustomerDisputedUpdated => Some(
                 request
                     .body
-                    .parse_struct::<paypal::DisputeOutcome>("PaypalWebooksEventType")
+                    .parse_struct::<paypal::PaypalDisputeEventBody>("PaypalDisputeEventBody")
                     .change_context(errors::ConnectorError::WebhookResponseEncodingFailed)?
-                    .outcome_code,
+                    .resource,
             ),
             PaypalWebhookEventType::CustomerDisputeCreated
             | PaypalWebhookEventType::RiskDisputeCreated
-            | PaypalWebhookEventType::CustomerDisputedUpdated
             | PaypalWebhookEventType::PaymentAuthorizationCreated
             | PaypalWebhookEventType::PaymentAuthorizationVoided
             | PaypalWebhookEventType::PaymentCaptureDeclined
@@ -2786,7 +2788,7 @@ impl IncomingWebhook for Paypal {
 
         Ok(transformers::get_payapl_webhooks_event(
             payload.event_type,
-            outcome,
+            dispute,
         ))
     }
 
@@ -3651,5 +3653,266 @@ mod external_refund_tests {
         let payload = Paypal::new().get_dispute_details(&request, None).unwrap();
         assert_eq!(payload.connector_dispute_id, "PP-D-27803");
         assert_eq!(payload.currency, enums::Currency::USD);
+    }
+}
+
+#[cfg(test)]
+mod dispute_webhook_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use api_models::webhooks::{IncomingWebhookEvent, ObjectReferenceId};
+    use serde_json::{json, Value};
+
+    use super::*;
+
+    fn details<'a>(
+        headers: &'a actix_web::http::header::HeaderMap,
+        body: &'a [u8],
+    ) -> IncomingWebhookRequestDetails<'a> {
+        IncomingWebhookRequestDetails {
+            method: actix_web::http::Method::POST,
+            uri: "/webhooks/paypal".parse().expect("valid test uri"),
+            headers,
+            body,
+            query_params: String::new(),
+        }
+    }
+
+    /// A dispute webhook shaped like PayPal's samples: the dispute is the `resource`, and a
+    /// resolved one carries its outcome at `resource.dispute_outcome.outcome_code`.
+    fn dispute_webhook(event_type: &str, resource_fields: Value) -> Vec<u8> {
+        let mut resource = json!({
+            "dispute_id": "PP-D-21540",
+            "create_time": "2026-11-20T13:35:44.000Z",
+            "update_time": "2026-11-22T09:10:02.000Z",
+            "disputed_transactions": [{
+                "seller_transaction_id": "00D10444LD479031K",
+                "invoice_number": "pay_7XKpQ1wGqVzM3_1",
+                "seller_protection_eligible": true
+            }],
+            "reason": "MERCHANDISE_OR_SERVICE_NOT_RECEIVED",
+            "dispute_channel": "INTERNAL",
+            "dispute_amount": {"currency_code": "USD", "value": "120.50"},
+            "dispute_life_cycle_stage": "CHARGEBACK",
+            "status": "OPEN",
+            "links": [{
+                "href": "https://api-m.sandbox.paypal.com/v1/customer/disputes/PP-D-21540",
+                "rel": "self",
+                "method": "GET"
+            }]
+        });
+        if let (Some(resource), Some(fields)) =
+            (resource.as_object_mut(), resource_fields.as_object())
+        {
+            for (key, value) in fields {
+                resource.insert(key.clone(), value.clone());
+            }
+        }
+        serde_json::to_vec(&json!({
+            "id": "WH-4M0448861G563140B-9EX36365822141321",
+            "create_time": "2026-11-22T09:10:05.000Z",
+            "resource_type": "dispute",
+            "event_type": event_type,
+            "summary": "A dispute was updated with case # PP-D-21540",
+            "resource": resource,
+            "event_version": "1.0"
+        }))
+        .unwrap()
+    }
+
+    fn event_of(body: &[u8]) -> IncomingWebhookEvent {
+        let headers = actix_web::http::header::HeaderMap::new();
+        Paypal::new()
+            .get_webhook_event_type(&details(&headers, body), None)
+            .unwrap()
+    }
+
+    fn dispute_details_of(body: &[u8]) -> disputes::DisputePayload {
+        let headers = actix_web::http::header::HeaderMap::new();
+        Paypal::new()
+            .get_dispute_details(&details(&headers, body), None)
+            .unwrap()
+    }
+
+    fn resolved_with(outcome_code: &str) -> Vec<u8> {
+        dispute_webhook(
+            "CUSTOMER.DISPUTE.RESOLVED",
+            json!({
+                "status": "RESOLVED",
+                "dispute_outcome": {
+                    "outcome_code": outcome_code,
+                    "amount_refunded": {"currency_code": "USD", "value": "120.50"}
+                }
+            }),
+        )
+    }
+
+    #[test]
+    fn resolved_disputes_read_the_outcome_from_the_resource() {
+        for (outcome_code, expected) in [
+            ("RESOLVED_BUYER_FAVOUR", IncomingWebhookEvent::DisputeLost),
+            ("RESOLVED_SELLER_FAVOUR", IncomingWebhookEvent::DisputeWon),
+            ("CANCELED_BY_BUYER", IncomingWebhookEvent::DisputeCancelled),
+            // Deprecated aliases of RESOLVED_BUYER_FAVOUR / RESOLVED_SELLER_FAVOUR.
+            ("ACCEPTED", IncomingWebhookEvent::DisputeLost),
+            ("DENIED", IncomingWebhookEvent::DisputeWon),
+            // Closed without a decision because a new dispute replaced it.
+            ("NONE", IncomingWebhookEvent::DisputeCancelled),
+            // PayPal paid out to "the merchant or customer": neither won nor lost follows.
+            (
+                "RESOLVED_WITH_PAYOUT",
+                IncomingWebhookEvent::EventNotSupported,
+            ),
+            ("A_FUTURE_OUTCOME", IncomingWebhookEvent::EventNotSupported),
+        ] {
+            assert_eq!(
+                event_of(&resolved_with(outcome_code)),
+                expected,
+                "outcome {outcome_code}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resolved_dispute_keeps_its_details_and_payment_reference() {
+        let body = resolved_with("RESOLVED_BUYER_FAVOUR");
+        let payload = dispute_details_of(&body);
+        assert_eq!(payload.connector_dispute_id, "PP-D-21540");
+        assert_eq!(payload.connector_status, "Resolved");
+        assert_eq!(payload.currency, enums::Currency::USD);
+        assert_eq!(payload.amount.to_string(), "12050");
+        assert_eq!(payload.dispute_stage, enums::DisputeStage::Dispute);
+        assert!(payload.created_at.is_some());
+        assert!(payload.updated_at.is_some());
+
+        let headers = actix_web::http::header::HeaderMap::new();
+        let reference = Paypal::new()
+            .get_webhook_object_reference_id(&details(&headers, &body))
+            .unwrap();
+        assert!(matches!(
+            reference,
+            ObjectReferenceId::PaymentId(api_models::payments::PaymentIdType::PaymentAttemptId(ref id))
+                if id == "pay_7XKpQ1wGqVzM3_1"
+        ));
+    }
+
+    #[test]
+    fn a_resolved_dispute_without_an_outcome_is_acknowledged_but_not_processed() {
+        let body = dispute_webhook("CUSTOMER.DISPUTE.RESOLVED", json!({"status": "RESOLVED"}));
+        assert_eq!(event_of(&body), IncomingWebhookEvent::EventNotSupported);
+        let body = dispute_webhook(
+            "CUSTOMER.DISPUTE.RESOLVED",
+            json!({"status": "RESOLVED", "dispute_outcome": {}}),
+        );
+        assert_eq!(event_of(&body), IncomingWebhookEvent::EventNotSupported);
+    }
+
+    #[test]
+    fn updated_disputes_follow_the_resource_status() {
+        for (status, expected) in [
+            ("OPEN", IncomingWebhookEvent::DisputeOpened),
+            (
+                "WAITING_FOR_SELLER_RESPONSE",
+                IncomingWebhookEvent::DisputeOpened,
+            ),
+            (
+                "WAITING_FOR_BUYER_RESPONSE",
+                IncomingWebhookEvent::DisputeOpened,
+            ),
+            // PayPal can send UNDER_REVIEW back to WAITING_FOR_*_RESPONSE, so it stays open.
+            ("UNDER_REVIEW", IncomingWebhookEvent::DisputeOpened),
+            ("OTHER", IncomingWebhookEvent::DisputeOpened),
+            ("A_FUTURE_STATUS", IncomingWebhookEvent::EventNotSupported),
+        ] {
+            let body = dispute_webhook("CUSTOMER.DISPUTE.UPDATED", json!({"status": status}));
+            assert_eq!(event_of(&body), expected, "status {status}");
+        }
+    }
+
+    #[test]
+    fn an_updated_dispute_that_is_resolved_takes_its_outcome() {
+        let body = dispute_webhook(
+            "CUSTOMER.DISPUTE.UPDATED",
+            json!({
+                "status": "RESOLVED",
+                "dispute_outcome": {"outcome_code": "RESOLVED_SELLER_FAVOUR"}
+            }),
+        );
+        assert_eq!(event_of(&body), IncomingWebhookEvent::DisputeWon);
+        let body = dispute_webhook("CUSTOMER.DISPUTE.UPDATED", json!({"status": "RESOLVED"}));
+        assert_eq!(event_of(&body), IncomingWebhookEvent::EventNotSupported);
+    }
+
+    #[test]
+    fn an_updated_dispute_records_its_status_and_stage() {
+        let payload = dispute_details_of(&dispute_webhook(
+            "CUSTOMER.DISPUTE.UPDATED",
+            json!({"status": "UNDER_REVIEW", "dispute_life_cycle_stage": "INQUIRY"}),
+        ));
+        assert_eq!(payload.connector_status, "UnderReview");
+        assert_eq!(payload.dispute_stage, enums::DisputeStage::PreDispute);
+        assert_eq!(payload.connector_dispute_id, "PP-D-21540");
+    }
+
+    #[test]
+    fn a_risk_dispute_opens_a_dispute() {
+        let body = dispute_webhook(
+            "RISK.DISPUTE.CREATED",
+            json!({
+                "reason": "UNAUTHORISED",
+                "dispute_channel": "EXTERNAL",
+                "status": "WAITING_FOR_SELLER_RESPONSE"
+            }),
+        );
+        assert_eq!(event_of(&body), IncomingWebhookEvent::DisputeOpened);
+        let payload = dispute_details_of(&body);
+        assert_eq!(payload.connector_dispute_id, "PP-D-21540");
+        assert_eq!(payload.connector_reason.as_deref(), Some("UNAUTHORISED"));
+    }
+
+    #[test]
+    fn a_created_dispute_still_opens_a_dispute() {
+        let body = dispute_webhook("CUSTOMER.DISPUTE.CREATED", json!({}));
+        assert_eq!(event_of(&body), IncomingWebhookEvent::DisputeOpened);
+        assert_eq!(dispute_details_of(&body).connector_status, "Open");
+    }
+
+    #[test]
+    fn payment_events_keep_their_mapping() {
+        for (event_type, expected) in [
+            (
+                "CHECKOUT.ORDER.COMPLETED",
+                IncomingWebhookEvent::PaymentIntentSuccess,
+            ),
+            (
+                "PAYMENT.CAPTURE.COMPLETED",
+                IncomingWebhookEvent::PaymentIntentSuccess,
+            ),
+            (
+                "PAYMENT.CAPTURE.PENDING",
+                IncomingWebhookEvent::PaymentIntentProcessing,
+            ),
+            (
+                "PAYMENT.CAPTURE.DECLINED",
+                IncomingWebhookEvent::PaymentIntentFailure,
+            ),
+            (
+                "CHECKOUT.ORDER.APPROVED",
+                IncomingWebhookEvent::EventNotSupported,
+            ),
+            (
+                "PAYMENT.AUTHORIZATION.VOIDED",
+                IncomingWebhookEvent::EventNotSupported,
+            ),
+            ("SOMETHING.NEW", IncomingWebhookEvent::EventNotSupported),
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "id": "WH-1",
+                "event_type": event_type,
+                "resource": {"id": "5O190127TN364715T"}
+            }))
+            .unwrap();
+            assert_eq!(event_of(&body), expected, "event {event_type}");
+        }
     }
 }
