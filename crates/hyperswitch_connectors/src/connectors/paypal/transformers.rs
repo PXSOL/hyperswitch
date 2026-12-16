@@ -5623,6 +5623,18 @@ impl TryFrom<&hyperswitch_domain_models::types::ConnectorWebhookRegisterRouterDa
     fn try_from(
         item: &hyperswitch_domain_models::types::ConnectorWebhookRegisterRouterData,
     ) -> Result<Self, Self::Error> {
+        // With partner credentials the access token belongs to the shared partner app, so the
+        // webhook would be created there (one app, at most 10 webhooks, every partner merchant's
+        // disputes) instead of on the merchant's own REST app: refuse before calling PayPal.
+        match PaypalAuthType::try_from(&item.connector_auth_type)?.get_credentials()? {
+            PaypalConnectorCredentials::StandardIntegration(_) => {}
+            PaypalConnectorCredentials::PartnerIntegration(_) => {
+                Err(errors::ConnectorError::NotSupported {
+                    message: "Webhook registration with partner credentials".to_string(),
+                    connector: "Paypal".into(),
+                })?
+            }
+        }
         Ok(Self {
             url: Secret::new(item.request.webhook_url.clone().expose().to_string()),
             event_types: PAYPAL_DISPUTE_WEBHOOK_EVENTS
@@ -7390,6 +7402,27 @@ mod webhook_registration_tests {
                 &connectors()
             )
             .is_err());
+    }
+
+    #[test]
+    fn partner_credentials_are_refused_before_any_webhook_is_created() {
+        let mut data = register_data();
+        data.connector_auth_type = ConnectorAuthType::SignatureKey {
+            api_key: Secret::new("partner-secret".into()),
+            key1: Secret::new("partner-client".into()),
+            api_secret: Secret::new("MERCHANTPAYERID".into()),
+        };
+        let error =
+            ConnectorWebhookRegisterType::get_request_body(Paypal::new(), &data, &connectors())
+                .unwrap_err();
+        assert!(matches!(
+            error.current_context(),
+            errors::ConnectorError::NotSupported { .. }
+        ));
+        assert!(
+            ConnectorWebhookRegisterType::build_request(Paypal::new(), &data, &connectors())
+                .is_err()
+        );
     }
 
     #[test]
