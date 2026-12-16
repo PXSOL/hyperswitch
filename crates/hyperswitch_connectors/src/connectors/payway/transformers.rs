@@ -436,8 +436,10 @@ impl TryFrom<&ConnectorAuthType> for PaywayAuthType {
 // The OpenAPI document lists lowercase statuses (approved, rejected, pre_approved, pending,
 // cancelled, refunded) while the functional documentation names the states in upper case
 // (PROCESS, PREAPPROVED, APPROVED, ACCREDITED, ANNULLED, ANNULMENT_APPROVED, REFUNDED,
-// REFUNDED_APPROVED, APPROVED_WITH_REFUND, REJECTED, REVIEW). The real casing has not been
-// verified live, so both vocabularies are accepted, case-insensitively.
+// REFUNDED_APPROVED, APPROVED_WITH_REFUND, REJECTED, REVIEW). Both vocabularies are accepted,
+// case-insensitively. Production returns lowercase and uses names the documents do not list:
+// `accredited` once the batch closed, and `refund_approved` (with `amount` 0) for a payment
+// refunded in full from the Payway panel after the batch close (seen 2026-12-16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaywayStatus {
     Approved,
@@ -466,7 +468,7 @@ impl PaywayStatus {
             "pending" | "process" | "processing" | "review" => Self::Pending,
             "rejected" => Self::Rejected,
             "annulled" | "annulment_approved" | "cancelled" | "canceled" => Self::Annulled,
-            "refunded" | "refunded_approved" => Self::Refunded,
+            "refunded" | "refunded_approved" | "refund_approved" => Self::Refunded,
             "approved_with_refund" => Self::PartiallyRefunded,
             _ => Self::Unknown,
         }
