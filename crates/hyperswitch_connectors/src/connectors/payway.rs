@@ -1451,7 +1451,13 @@ mod payment_sync_tests {
 
     #[test]
     fn a_settled_refunded_payment_reports_one_balance_refund() {
-        for status in ["refunded", "REFUNDED", "refunded_approved"] {
+        for status in [
+            "refunded",
+            "REFUNDED",
+            "refunded_approved",
+            "refund_approved",
+            "REFUND_APPROVED",
+        ] {
             let (attempt_status, _, activity) = sync(&with_status(status), AttemptStatus::Charged);
             assert_eq!(attempt_status, AttemptStatus::Charged, "{status}");
             assert_eq!(
@@ -1665,6 +1671,7 @@ mod payment_sync_tests {
             for (status, id) in [
                 ("refunded", "refund_15403386"),
                 ("REFUNDED_APPROVED", "refund_15403386"),
+                ("refund_approved", "refund_15403386"),
             ] {
                 let (after, _, activity) = sync(&with_status(status), attempt_status);
                 assert_eq!(after, AttemptStatus::Charged, "{status}");
@@ -1745,6 +1752,31 @@ mod payment_sync_tests {
         );
         assert_eq!(data.status, AttemptStatus::Charged);
         assert!(data.connector_response.is_none());
+    }
+
+    /// A payment refunded in full from the Payway panel after the batch close, as production
+    /// returned it on 2026-12-16 (ids changed): status `refund_approved`, `amount` 0.
+    #[test]
+    fn a_full_refund_made_in_the_panel_after_the_batch_close_reports_a_balance_refund() {
+        let body = json!({
+            "id": 1032000001,
+            "site_transaction_id": "pay_refundapproved_1",
+            "payment_method_id": 31,
+            "amount": 0,
+            "currency": "ars",
+            "status": "refund_approved",
+            "installments": 1,
+            "status_details": {"ticket": "2", "error": null}
+        });
+        for attempt_status in [AttemptStatus::Charged, AttemptStatus::Pending] {
+            let data = handle_sync_response_for(attempt_status, 12_751_334, body.clone());
+            assert_eq!(data.status, AttemptStatus::Charged, "{attempt_status:?}");
+            let refund = only_activity_refund(&data);
+            assert_eq!(refund.connector_refund_id, "refund_1032000001");
+            assert_eq!(refund.status, enums::RefundStatus::Success);
+            assert!(refund.amount_is_remaining_balance);
+            assert!(!refund.amount_is_cumulative_total);
+        }
     }
 
     /// `GET /payments/{id}` as the Payway sandbox returned it (2026-10-05, ids and ticket data
