@@ -7572,4 +7572,29 @@ mod webhook_registration_tests {
         assert_eq!(error.code, "WEBHOOK_NUMBER_LIMIT_EXCEEDED");
         assert_eq!(error.message, "Maximum number of webhooks exceeded");
     }
+
+    #[test]
+    fn authentication_and_permission_errors_keep_paypals_code() {
+        for (status, body, code) in [
+            (
+                401u16,
+                r#"{"name":"AUTHENTICATION_FAILURE","message":"Authentication failed due to invalid authentication credentials or a missing Authorization header.","links":[{"href":"https://developer.paypal.com/docs/api/overview/#error","rel":"information_link"}]}"#,
+                "AUTHENTICATION_FAILURE",
+            ),
+            (
+                403,
+                r#"{"name":"NOT_AUTHORIZED","message":"Authorization failed due to insufficient permissions.","debug_id":"f0e5b1c1d2a3","details":[{"issue":"PERMISSION_DENIED","description":"You do not have permission to access or perform operations on this resource."}]}"#,
+                "NOT_AUTHORIZED",
+            ),
+        ] {
+            let error = ConnectorWebhookRegisterType::get_error_response(
+                Paypal::new(),
+                response(body, status),
+                None,
+            )
+            .unwrap();
+            assert_eq!(error.code, code);
+            assert_eq!(error.status_code, status);
+        }
+    }
 }

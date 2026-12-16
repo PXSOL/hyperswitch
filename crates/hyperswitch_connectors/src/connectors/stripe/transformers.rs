@@ -8052,4 +8052,29 @@ mod webhook_registration_tests {
         );
         assert!(outcome.webhook_secret.is_none());
     }
+
+    #[test]
+    fn permission_and_request_errors_keep_stripes_code() {
+        for (status, body, code) in [
+            (
+                403u16,
+                r#"{"error":{"code":"secret_key_required","message":"The provided key 'rk_live_****abcd' does not have the required permissions for this endpoint on account 'acct_1'.","type":"invalid_request_error"}}"#,
+                "secret_key_required",
+            ),
+            (
+                400,
+                r#"{"error":{"code":"parameter_unknown","message":"Received unknown parameter: enabled_events[6]","param":"enabled_events[6]","type":"invalid_request_error"}}"#,
+                "parameter_unknown",
+            ),
+        ] {
+            let error = ConnectorWebhookRegisterType::get_error_response(
+                Stripe::new(),
+                response(body, status),
+                None,
+            )
+            .unwrap();
+            assert_eq!(error.code, code);
+            assert_eq!(error.status_code, status);
+        }
+    }
 }
