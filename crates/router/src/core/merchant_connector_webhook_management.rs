@@ -18,6 +18,7 @@ use hyperswitch_domain_models::{
     },
     router_response_types::merchant_connector_webhook_management::{
         ConnectorWebhookGenerateSecretResponse, ConnectorWebhookRegisterResponse,
+        WebhookRegistrationOutcome,
     },
 };
 use hyperswitch_interfaces::api::{ConnectorSpecifications, ConnectorValidation};
@@ -228,20 +229,8 @@ pub async fn register_connector_webhook(
     let scope_type = configure_connector_webhook_flow::determine_scope_type(scope);
     let requested = configure_connector_webhook_flow::extract_requested_identifiers(scope);
 
-    type RegistrationOutcome = (
-        ScopeIdentifier,
-        WebhookRegistrationResult,
-        Option<common_utils::pii::SecretSerdeValue>,
-        Option<String>,
-    );
-    type GroupedRegistrationOutcomes = HashMap<
-        ScopeIdentifier,
-        Vec<(
-            WebhookRegistrationResult,
-            Option<common_utils::pii::SecretSerdeValue>,
-            Option<String>,
-        )>,
-    >;
+    type RegistrationOutcome = (ScopeIdentifier, WebhookRegistrationOutcome);
+    type GroupedRegistrationOutcomes = HashMap<ScopeIdentifier, Vec<WebhookRegistrationOutcome>>;
 
     let registration_futures = registration_plan.into_iter().map(|(identifier, base_url)| {
         let state = &state;
@@ -304,9 +293,8 @@ pub async fn register_connector_webhook(
                 Ok(Some(token)) => router_data.access_token = Some(token),
                 Ok(None) => {}
                 Err(err) => {
-                    return Ok((
-                        identifier.clone(),
-                        WebhookRegistrationResult {
+                    return Ok((identifier.clone(), WebhookRegistrationOutcome {
+                        result: WebhookRegistrationResult {
                             identifier: identifier.clone(),
                             status: common_enums::WebhookRegistrationStatus::Failure,
                             connector_webhook_id: None,
@@ -317,9 +305,9 @@ pub async fn register_connector_webhook(
                                 },
                             ),
                         },
-                        None,
-                        None,
-                    ));
+                        metadata: None,
+                        webhook_secret: None,
+                    }));
                 }
             }
 
@@ -341,9 +329,8 @@ pub async fn register_connector_webhook(
                         scope=?identifier,
                         "Connector webhook registration call failed; continuing with next item"
                     );
-                    return Ok((
-                        identifier.clone(),
-                        WebhookRegistrationResult {
+                    return Ok((identifier.clone(), WebhookRegistrationOutcome {
+                        result: WebhookRegistrationResult {
                             identifier: identifier.clone(),
                             status: common_enums::WebhookRegistrationStatus::Failure,
                             connector_webhook_id: None,
@@ -354,39 +341,19 @@ pub async fn register_connector_webhook(
                                 },
                             ),
                         },
-                        None,
-                        None,
-                    ));
+                        metadata: None,
+                        webhook_secret: None,
+                    }));
                 }
             };
 
-            let (result, metadata) = match response.response {
-                Ok(success) => {
-                    let result = WebhookRegistrationResult {
-                        identifier: identifier.clone(),
-                        status: success.status,
-                        connector_webhook_id: success.connector_webhook_id,
-                        error: None,
-                    };
-                    (result, success.metadata)
-                }
-                Err(err) => (
-                    WebhookRegistrationResult {
-                        identifier: identifier.clone(),
-                        status: common_enums::WebhookRegistrationStatus::Failure,
-                        connector_webhook_id: None,
-                        error: Some(api_models::merchant_connector_webhook_management::WebhookRegistrationError {
-                            code: err.code,
-                            message: err.message,
-                        }),
-                    },
-                    None,
-                ),
-            };
+            // The webhook secret a connector returns on registration (Stripe's signing secret,
+            // PayPal's webhook id) stays inside the outcome: only the merchant_secret update
+            // below reads it, never the results returned to the caller.
+            let outcome =
+                WebhookRegistrationOutcome::from_connector_response(identifier.clone(), response.response);
 
-            let connector_webhook_id = result.connector_webhook_id.clone();
-
-            Ok((identifier, result, metadata, connector_webhook_id))
+            Ok((identifier, outcome))
         }
     });
 
@@ -397,13 +364,12 @@ pub async fn register_connector_webhook(
     let mut results = Vec::with_capacity(registration_outcomes.len());
     let mut grouped_outcomes: GroupedRegistrationOutcomes = HashMap::new();
 
-    for (identifier, result, metadata, connector_webhook_id) in registration_outcomes {
-        results.push(result.clone());
-        grouped_outcomes.entry(identifier).or_default().push((
-            result,
-            metadata,
-            connector_webhook_id,
-        ));
+    for (identifier, outcome) in registration_outcomes {
+        results.push(outcome.result.clone());
+        grouped_outcomes
+            .entry(identifier)
+            .or_default()
+            .push(outcome);
     }
 
     // An identifier is considered fully registered only when every planned
@@ -413,6 +379,7 @@ pub async fn register_connector_webhook(
     let mut registration_entries = Vec::new();
     let mut metadata_patches = Vec::new();
     let mut first_successful_webhook_id = None;
+    let mut registration_secret = None;
     let mut successful_identifiers = HashSet::new();
     let mut scopes_to_remove = Vec::new();
 
@@ -420,11 +387,11 @@ pub async fn register_connector_webhook(
         let all_succeeded = grouped_outcomes
             .get(identifier)
             .map(|outcomes| {
-                outcomes.iter().all(|(result, _, webhook_id)| {
+                outcomes.iter().all(|outcome| {
                     matches!(
-                        result.status,
+                        outcome.result.status,
                         common_enums::WebhookRegistrationStatus::Success
-                    ) && webhook_id.is_some()
+                    ) && outcome.result.connector_webhook_id.is_some()
                 })
             })
             .unwrap_or(false);
@@ -432,15 +399,18 @@ pub async fn register_connector_webhook(
         if all_succeeded {
             successful_identifiers.insert(identifier.clone());
             if let Some(outcomes) = grouped_outcomes.get(identifier) {
-                for (_, metadata, connector_webhook_id) in outcomes {
-                    if let Some(webhook_id) = connector_webhook_id {
+                for outcome in outcomes {
+                    if let Some(webhook_id) = &outcome.result.connector_webhook_id {
                         if first_successful_webhook_id.is_none() {
                             first_successful_webhook_id = Some(webhook_id.clone());
                         }
                         registration_entries.push((webhook_id.clone(), identifier.clone()));
                     }
-                    if let Some(metadata) = metadata {
+                    if let Some(metadata) = &outcome.metadata {
                         metadata_patches.push(metadata.clone());
+                    }
+                    if registration_secret.is_none() {
+                        registration_secret = outcome.webhook_secret.clone();
                     }
                 }
             }
@@ -471,9 +441,12 @@ pub async fn register_connector_webhook(
         None
     };
 
+    // A secret generated by the GenerateSecret flow wins; otherwise the one the registration call
+    // returned (Stripe, PayPal) is stored. Either way it lands only in merchant_secret.
     let generated_secret = generate_secret_response
         .as_ref()
-        .and_then(|resp| resp.secret.clone());
+        .and_then(|resp| resp.secret.clone())
+        .or(registration_secret);
 
     let mca_update =
         configure_connector_webhook_flow::construct_connector_webhook_registration_details(

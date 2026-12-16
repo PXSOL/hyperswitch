@@ -4590,6 +4590,10 @@ api_key = "Client Secret"
 key1 = "Client ID"
 [paypal.connector_webhook_details]
 merchant_secret = "Source verification key"
+[paypal.connector_webhook_register_details]
+label="Webhook Registration"
+webhook_auto_configuration_supported=true
+scope_type="not_specific"
 [[paypal.metadata.paypal_sdk]]
 name="client_id"
 label="Client Id"
@@ -5271,6 +5275,10 @@ options=["default","enabled","disabled"]
 api_key = "Secret Key"
 [stripe.connector_webhook_details]
 merchant_secret = "Source verification key"
+[stripe.connector_webhook_register_details]
+label="Webhook Registration"
+webhook_auto_configuration_supported=true
+scope_type="not_specific"
 
 [[stripe.metadata.apple_pay]]
 name = "certificate"

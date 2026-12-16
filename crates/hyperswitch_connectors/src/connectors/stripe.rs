@@ -2,7 +2,10 @@ pub mod transformers;
 
 use std::{collections::HashMap, sync::LazyLock};
 
-use api_models::webhooks::IncomingWebhookEvent;
+use api_models::{
+    merchant_connector_webhook_management::{Scope, ScopeIdentifier},
+    webhooks::IncomingWebhookEvent,
+};
 use common_enums::{
     CallConnectorAction, CaptureMethod, PaymentAction, PaymentChargeType, PaymentMethodType,
     PaymentResourceUpdateStatus, StripeChargeType,
@@ -22,11 +25,17 @@ use hyperswitch_domain_models::{
     payment_method_data::PaymentMethodData,
     router_data::{AccessToken, ConnectorAuthType, ErrorResponse, RouterData},
     router_flow_types::{
+        merchant_connector_webhook_management::{
+            ConnectorWebhookGenerateSecret, ConnectorWebhookRegister,
+        },
         Accept, AccessTokenAuth, Authorize, Capture, CreateConnectorCustomer, Evidence, Execute,
         IncrementalAuthorization, PSync, PaymentMethodToken, RSync, Retrieve, Session,
         SetupMandate, UpdateMetadata, Upload, Void,
     },
     router_request_types::{
+        merchant_connector_webhook_management::{
+            ConnectorWebhookGenerateSecretRequest, ConnectorWebhookRegisterRequest,
+        },
         AcceptDisputeRequestData, AccessTokenRequestData, ConnectorCustomerData,
         PaymentMethodTokenizationData, PaymentsAuthorizeData, PaymentsCancelData,
         PaymentsCaptureData, PaymentsIncrementalAuthorizationData, PaymentsSessionData,
@@ -35,15 +44,18 @@ use hyperswitch_domain_models::{
         UploadFileRequestData,
     },
     router_response_types::{
+        merchant_connector_webhook_management::{
+            ConnectorWebhookGenerateSecretResponse, ConnectorWebhookRegisterResponse,
+        },
         AcceptDisputeResponse, ConnectorInfo, PaymentMethodDetails, PaymentsResponseData,
         RefundsResponseData, RetrieveFileResponse, SubmitEvidenceResponse, SupportedPaymentMethods,
         SupportedPaymentMethodsExt, UploadFileResponse,
     },
     types::{
-        ConnectorCustomerRouterData, PaymentsAuthorizeRouterData, PaymentsCancelRouterData,
-        PaymentsCaptureRouterData, PaymentsIncrementalAuthorizationRouterData,
-        PaymentsSyncRouterData, PaymentsUpdateMetadataRouterData, RefundsRouterData,
-        TokenizationRouterData,
+        ConnectorCustomerRouterData, ConnectorWebhookRegisterRouterData,
+        PaymentsAuthorizeRouterData, PaymentsCancelRouterData, PaymentsCaptureRouterData,
+        PaymentsIncrementalAuthorizationRouterData, PaymentsSyncRouterData,
+        PaymentsUpdateMetadataRouterData, RefundsRouterData, TokenizationRouterData,
     },
 };
 #[cfg(feature = "payouts")]
@@ -62,7 +74,8 @@ use hyperswitch_interfaces::{
         disputes::{AcceptDispute, Dispute, SubmitEvidence},
         files::{FilePurpose, FileUpload, RetrieveFile, UploadFile},
         ConnectorCommon, ConnectorCommonExt, ConnectorIntegration, ConnectorRedirectResponse,
-        ConnectorSpecifications, ConnectorValidation, PaymentIncrementalAuthorization,
+        ConnectorSpecifications, ConnectorValidation, GenerateConnectorWebhookSecret,
+        PaymentIncrementalAuthorization, WebhookGenerateSecret, WebhookRegister,
     },
     configs::Connectors,
     consts::{NO_ERROR_CODE, NO_ERROR_MESSAGE},
@@ -70,10 +83,10 @@ use hyperswitch_interfaces::{
     errors::ConnectorError,
     events::connector_api_logs::ConnectorEvent,
     types::{
-        AcceptDisputeType, ConnectorCustomerType, IncrementalAuthorizationType,
-        PaymentsAuthorizeType, PaymentsCaptureType, PaymentsSyncType, PaymentsUpdateMetadataType,
-        PaymentsVoidType, RefundExecuteType, RefundSyncType, Response, RetrieveFileType,
-        SubmitEvidenceType, TokenizationType, UploadFileType,
+        AcceptDisputeType, ConnectorCustomerType, ConnectorWebhookRegisterType,
+        IncrementalAuthorizationType, PaymentsAuthorizeType, PaymentsCaptureType, PaymentsSyncType,
+        PaymentsUpdateMetadataType, PaymentsVoidType, RefundExecuteType, RefundSyncType, Response,
+        RetrieveFileType, SubmitEvidenceType, TokenizationType, UploadFileType,
     },
     webhooks::{IncomingWebhook, IncomingWebhookRequestDetails, WebhookContext},
 };
@@ -4039,6 +4052,115 @@ static STRIPE_SUPPORTED_WEBHOOK_FLOWS: [common_enums::EventClass; 3] = [
     common_enums::EventClass::Disputes,
 ];
 
+impl WebhookRegister for Stripe {}
+
+/// Creates a webhook endpoint for the merchant connector account through
+/// `POST /v1/webhook_endpoints` (https://docs.stripe.com/api/webhook_endpoints/create).
+///
+/// The endpoint's signing secret is returned only by this call. A provider error is reported as a
+/// failed registration with Stripe's code and message; nothing is listed, reused or patched.
+/// Stripe accepts several endpoints with the same URL, so a retry after a timeout whose request
+/// did reach Stripe leaves an earlier endpoint behind whose secret was never received: that
+/// endpoint's deliveries fail verification until it is deleted in the Stripe dashboard.
+impl
+    ConnectorIntegration<
+        ConnectorWebhookRegister,
+        ConnectorWebhookRegisterRequest,
+        ConnectorWebhookRegisterResponse,
+    > for Stripe
+{
+    fn get_headers(
+        &self,
+        req: &ConnectorWebhookRegisterRouterData,
+        connectors: &Connectors,
+    ) -> CustomResult<Vec<(String, Maskable<String>)>, ConnectorError> {
+        self.build_headers(req, connectors)
+    }
+
+    fn get_content_type(&self) -> &'static str {
+        self.common_get_content_type()
+    }
+
+    fn get_url(
+        &self,
+        req: &ConnectorWebhookRegisterRouterData,
+        _connectors: &Connectors,
+    ) -> CustomResult<String, ConnectorError> {
+        Ok(req.request.base_url.to_string())
+    }
+
+    fn get_request_body(
+        &self,
+        req: &ConnectorWebhookRegisterRouterData,
+        _connectors: &Connectors,
+    ) -> CustomResult<RequestContent, ConnectorError> {
+        let connector_req = stripe::StripeWebhookEndpointRequest::try_from(req)?;
+        Ok(RequestContent::FormUrlEncoded(Box::new(connector_req)))
+    }
+
+    fn build_request(
+        &self,
+        req: &ConnectorWebhookRegisterRouterData,
+        connectors: &Connectors,
+    ) -> CustomResult<Option<Request>, ConnectorError> {
+        Ok(Some(
+            RequestBuilder::new()
+                .method(Method::Post)
+                .url(&ConnectorWebhookRegisterType::get_url(
+                    self, req, connectors,
+                )?)
+                .attach_default_headers()
+                .headers(ConnectorWebhookRegisterType::get_headers(
+                    self, req, connectors,
+                )?)
+                .set_body(ConnectorWebhookRegisterType::get_request_body(
+                    self, req, connectors,
+                )?)
+                .build(),
+        ))
+    }
+
+    fn handle_response(
+        &self,
+        data: &ConnectorWebhookRegisterRouterData,
+        event_builder: Option<&mut ConnectorEvent>,
+        res: Response,
+    ) -> CustomResult<ConnectorWebhookRegisterRouterData, ConnectorError> {
+        let response: stripe::StripeWebhookEndpointResponse = res
+            .response
+            .parse_struct("StripeWebhookEndpointResponse")
+            .change_context(ConnectorError::ResponseDeserializationFailed)?;
+        // `secret` is a `Secret`: the masked serialization and the Debug output both hide it.
+        event_builder.map(|i| i.set_response_body(&response));
+        router_env::logger::info!(connector_response=?response);
+        RouterData::try_from(ResponseRouterData {
+            response,
+            data: data.clone(),
+            http_code: res.status_code,
+        })
+    }
+
+    fn get_error_response(
+        &self,
+        res: Response,
+        event_builder: Option<&mut ConnectorEvent>,
+    ) -> CustomResult<ErrorResponse, ConnectorError> {
+        // Stripe answers every endpoint with the same `{"error": {...}}` body: reuse its parser.
+        RefundExecuteType::get_error_response(self, res, event_builder)
+    }
+}
+
+impl WebhookGenerateSecret for Stripe {}
+impl GenerateConnectorWebhookSecret for Stripe {}
+impl
+    ConnectorIntegration<
+        ConnectorWebhookGenerateSecret,
+        ConnectorWebhookGenerateSecretRequest,
+        ConnectorWebhookGenerateSecretResponse,
+    > for Stripe
+{
+}
+
 impl ConnectorSpecifications for Stripe {
     fn get_connector_about(&self) -> Option<&'static ConnectorInfo> {
         Some(&STRIPE_CONNECTOR_INFO)
@@ -4050,6 +4172,26 @@ impl ConnectorSpecifications for Stripe {
 
     fn get_supported_webhook_flows(&self) -> Option<&'static [common_enums::EventClass]> {
         Some(&STRIPE_SUPPORTED_WEBHOOK_FLOWS)
+    }
+
+    /// One webhook endpoint per account, created at Stripe's webhook endpoints API.
+    fn get_webhook_registration_plan(
+        &self,
+        scope: &Scope,
+        connectors: &Connectors,
+    ) -> CustomResult<Vec<(ScopeIdentifier, String)>, ConnectorError> {
+        match scope {
+            Scope::NotSpecific => Ok(vec![(
+                ScopeIdentifier::NotSpecific,
+                format!("{}v1/webhook_endpoints", self.base_url(connectors)),
+            )]),
+            Scope::PaymentMethodTypes(_) | Scope::EventTypes(_) => {
+                Err(ConnectorError::NotSupported {
+                    message: "Scope type not supported".to_string(),
+                    connector: "Stripe".into(),
+                })?
+            }
+        }
     }
 
     fn should_call_connector_customer(

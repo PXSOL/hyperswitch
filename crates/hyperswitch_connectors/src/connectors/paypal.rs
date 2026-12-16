@@ -1,6 +1,7 @@
 pub mod transformers;
 use std::{fmt::Write, sync::LazyLock};
 
+use api_models::merchant_connector_webhook_management::{Scope, ScopeIdentifier};
 use base64::Engine;
 use common_enums::{enums, CallConnectorAction, PaymentAction};
 use common_utils::{
@@ -19,6 +20,9 @@ use hyperswitch_domain_models::{
     router_data::{AccessToken, ConnectorAuthType, ErrorResponse, RouterData},
     router_flow_types::{
         access_token_auth::AccessTokenAuth,
+        merchant_connector_webhook_management::{
+            ConnectorWebhookGenerateSecret, ConnectorWebhookRegister,
+        },
         payments::{
             Authorize, Capture, ExtendAuthorization, IncrementalAuthorization, PSync,
             PaymentMethodToken, PostSessionTokens, SdkSessionUpdate, Session, SetupMandate, Void,
@@ -28,6 +32,9 @@ use hyperswitch_domain_models::{
         CompleteAuthorize, CreateOrder, PreAuthenticate, VerifyWebhookSource,
     },
     router_request_types::{
+        merchant_connector_webhook_management::{
+            ConnectorWebhookGenerateSecretRequest, ConnectorWebhookRegisterRequest,
+        },
         AccessTokenRequestData, CompleteAuthorizeData, CreateOrderRequestData,
         PaymentMethodTokenizationData, PaymentsAuthorizeData, PaymentsCancelData,
         PaymentsCaptureData, PaymentsExtendAuthorizationData, PaymentsIncrementalAuthorizationData,
@@ -36,12 +43,15 @@ use hyperswitch_domain_models::{
         SdkPaymentsSessionUpdateData, SetupMandateRequestData, VerifyWebhookSourceRequestData,
     },
     router_response_types::{
+        merchant_connector_webhook_management::{
+            ConnectorWebhookGenerateSecretResponse, ConnectorWebhookRegisterResponse,
+        },
         ConnectorInfo, PaymentMethodDetails, PaymentsResponseData, RefundsResponseData,
         SupportedPaymentMethods, SupportedPaymentMethodsExt, VerifyWebhookSourceResponseData,
     },
     types::{
-        CreateOrderRouterData, PaymentsAuthorizeRouterData, PaymentsCancelRouterData,
-        PaymentsCaptureRouterData, PaymentsCompleteAuthorizeRouterData,
+        ConnectorWebhookRegisterRouterData, CreateOrderRouterData, PaymentsAuthorizeRouterData,
+        PaymentsCancelRouterData, PaymentsCaptureRouterData, PaymentsCompleteAuthorizeRouterData,
         PaymentsExtendAuthorizationRouterData, PaymentsIncrementalAuthorizationRouterData,
         PaymentsPostAuthenticateRouterData, PaymentsPostSessionTokensRouterData,
         PaymentsPreAuthenticateRouterData, PaymentsSessionRouterData, PaymentsSyncRouterData,
@@ -60,19 +70,20 @@ use hyperswitch_interfaces::types::{PayoutFulfillType, PayoutSyncType};
 use hyperswitch_interfaces::{
     api::{
         self, ConnectorCommon, ConnectorCommonExt, ConnectorIntegration, ConnectorRedirectResponse,
-        ConnectorSpecifications, ConnectorValidation, PaymentIncrementalAuthorization,
+        ConnectorSpecifications, ConnectorValidation, GenerateConnectorWebhookSecret,
+        PaymentIncrementalAuthorization, WebhookGenerateSecret, WebhookRegister,
     },
     configs::Connectors,
     consts::{NO_ERROR_CODE, NO_ERROR_MESSAGE},
     disputes, errors,
     events::connector_api_logs::ConnectorEvent,
     types::{
-        CreateOrderType, ExtendedAuthorizationType, IncrementalAuthorizationType,
-        PaymentsAuthorizeType, PaymentsCaptureType, PaymentsCompleteAuthorizeType,
-        PaymentsPostAuthenticateType, PaymentsPostSessionTokensType, PaymentsPreAuthenticateType,
-        PaymentsSessionType, PaymentsSyncType, PaymentsVoidType, RefreshTokenType,
-        RefundExecuteType, RefundSyncType, Response, SdkSessionUpdateType, SetupMandateType,
-        VerifyWebhookSourceType,
+        ConnectorWebhookRegisterType, CreateOrderType, ExtendedAuthorizationType,
+        IncrementalAuthorizationType, PaymentsAuthorizeType, PaymentsCaptureType,
+        PaymentsCompleteAuthorizeType, PaymentsPostAuthenticateType, PaymentsPostSessionTokensType,
+        PaymentsPreAuthenticateType, PaymentsSessionType, PaymentsSyncType, PaymentsVoidType,
+        RefreshTokenType, RefundExecuteType, RefundSyncType, Response, SdkSessionUpdateType,
+        SetupMandateType, VerifyWebhookSourceType,
     },
     webhooks::{IncomingWebhook, IncomingWebhookRequestDetails, WebhookContext},
 };
@@ -3159,6 +3170,152 @@ fn is_bcdc_authorize(current_flow: &api::CurrentFlowInfo) -> bool {
     )
 }
 
+impl WebhookRegister for Paypal {}
+
+/// Creates a webhook for the merchant connector account through
+/// `POST /v1/notifications/webhooks` (https://developer.paypal.com/docs/api/webhooks/v1/).
+///
+/// Webhooks belong to the REST app whose access token creates them, and PayPal allows ten per app:
+/// the call uses the account's own token and neither the shared `PayPal-Request-Id` nor a partner
+/// auth assertion. A provider error (`WEBHOOK_URL_ALREADY_EXISTS`,
+/// `WEBHOOK_NUMBER_LIMIT_EXCEEDED`) is reported as a failed registration with PayPal's code and
+/// message; nothing is listed, reused or patched.
+impl
+    ConnectorIntegration<
+        ConnectorWebhookRegister,
+        ConnectorWebhookRegisterRequest,
+        ConnectorWebhookRegisterResponse,
+    > for Paypal
+{
+    fn get_headers(
+        &self,
+        req: &ConnectorWebhookRegisterRouterData,
+        _connectors: &Connectors,
+    ) -> CustomResult<Vec<(String, Maskable<String>)>, errors::ConnectorError> {
+        let access_token = req
+            .access_token
+            .as_ref()
+            .ok_or(errors::ConnectorError::FailedToObtainAuthType)?;
+        Ok(vec![
+            (
+                headers::CONTENT_TYPE.to_string(),
+                ConnectorWebhookRegisterType::get_content_type(self)
+                    .to_string()
+                    .into(),
+            ),
+            (
+                headers::AUTHORIZATION.to_string(),
+                format!("Bearer {}", access_token.token.peek()).into_masked(),
+            ),
+            (
+                auth_headers::PAYPAL_PARTNER_ATTRIBUTION_ID.to_string(),
+                auth_headers::PAYPAL_PARTNER_ATTRIBUTION_ID_VALUE
+                    .to_string()
+                    .into(),
+            ),
+        ])
+    }
+
+    fn get_content_type(&self) -> &'static str {
+        self.common_get_content_type()
+    }
+
+    fn get_url(
+        &self,
+        req: &ConnectorWebhookRegisterRouterData,
+        _connectors: &Connectors,
+    ) -> CustomResult<String, errors::ConnectorError> {
+        Ok(req.request.base_url.to_string())
+    }
+
+    fn get_request_body(
+        &self,
+        req: &ConnectorWebhookRegisterRouterData,
+        _connectors: &Connectors,
+    ) -> CustomResult<RequestContent, errors::ConnectorError> {
+        let connector_req = paypal::PaypalWebhookCreateRequest::try_from(req)?;
+        Ok(RequestContent::Json(Box::new(connector_req)))
+    }
+
+    fn build_request(
+        &self,
+        req: &ConnectorWebhookRegisterRouterData,
+        connectors: &Connectors,
+    ) -> CustomResult<Option<Request>, errors::ConnectorError> {
+        Ok(Some(
+            RequestBuilder::new()
+                .method(Method::Post)
+                .url(&ConnectorWebhookRegisterType::get_url(
+                    self, req, connectors,
+                )?)
+                .attach_default_headers()
+                .headers(ConnectorWebhookRegisterType::get_headers(
+                    self, req, connectors,
+                )?)
+                .set_body(ConnectorWebhookRegisterType::get_request_body(
+                    self, req, connectors,
+                )?)
+                .build(),
+        ))
+    }
+
+    fn handle_response(
+        &self,
+        data: &ConnectorWebhookRegisterRouterData,
+        event_builder: Option<&mut ConnectorEvent>,
+        res: Response,
+    ) -> CustomResult<ConnectorWebhookRegisterRouterData, errors::ConnectorError> {
+        let response: paypal::PaypalWebhookCreateResponse = res
+            .response
+            .parse_struct("PaypalWebhookCreateResponse")
+            .change_context(errors::ConnectorError::ResponseDeserializationFailed)?;
+        event_builder.map(|i| i.set_response_body(&response));
+        router_env::logger::info!(connector_response=?response);
+        RouterData::try_from(ResponseRouterData {
+            response,
+            data: data.clone(),
+            http_code: res.status_code,
+        })
+    }
+
+    fn get_error_response(
+        &self,
+        res: Response,
+        event_builder: Option<&mut ConnectorEvent>,
+    ) -> CustomResult<ErrorResponse, errors::ConnectorError> {
+        // The Webhooks API names its errors (`name`) and usually sends no `details`, which the
+        // shared error builder needs for a code: report PayPal's name and message directly.
+        let parsed: Result<paypal::PaypalPaymentErrorResponse, _> =
+            res.response.parse_struct("Paypal ErrorResponse");
+        match parsed {
+            Ok(response) => {
+                event_builder.map(|i| i.set_error_response_body(&response));
+                router_env::logger::info!(connector_response=?response);
+                Ok(ErrorResponse {
+                    status_code: res.status_code,
+                    code: response.name.unwrap_or_else(|| NO_ERROR_CODE.to_string()),
+                    message: response.message.clone(),
+                    reason: Some(response.message),
+                    connector_transaction_id: response.debug_id,
+                    ..ErrorResponse::default()
+                })
+            }
+            Err(_) => self.build_error_response(res, event_builder),
+        }
+    }
+}
+
+impl WebhookGenerateSecret for Paypal {}
+impl GenerateConnectorWebhookSecret for Paypal {}
+impl
+    ConnectorIntegration<
+        ConnectorWebhookGenerateSecret,
+        ConnectorWebhookGenerateSecretRequest,
+        ConnectorWebhookGenerateSecretResponse,
+    > for Paypal
+{
+}
+
 impl ConnectorSpecifications for Paypal {
     // BCDC (guest card checkout) creates the order and confirms the card as two legs before the
     // settle call of Authorize. Cards without the selector keep the single ACDC call.
@@ -3229,6 +3386,26 @@ impl ConnectorSpecifications for Paypal {
 
     fn get_supported_webhook_flows(&self) -> Option<&'static [enums::EventClass]> {
         Some(&PAYPAL_SUPPORTED_WEBHOOK_FLOWS)
+    }
+
+    /// One webhook per account, created at PayPal's Webhooks API.
+    fn get_webhook_registration_plan(
+        &self,
+        scope: &Scope,
+        connectors: &Connectors,
+    ) -> CustomResult<Vec<(ScopeIdentifier, String)>, errors::ConnectorError> {
+        match scope {
+            Scope::NotSpecific => Ok(vec![(
+                ScopeIdentifier::NotSpecific,
+                format!("{}v1/notifications/webhooks", self.base_url(connectors)),
+            )]),
+            Scope::PaymentMethodTypes(_) | Scope::EventTypes(_) => {
+                Err(errors::ConnectorError::NotSupported {
+                    message: "Scope type not supported".to_string(),
+                    connector: "Paypal".into(),
+                })?
+            }
+        }
     }
     fn is_sdk_client_token_generation_enabled(&self) -> bool {
         true

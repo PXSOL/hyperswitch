@@ -6470,6 +6470,99 @@ impl<F, T>
     }
 }
 
+/// Events a registered Stripe webhook endpoint delivers: refunds and the whole dispute life
+/// cycle, all of which `IncomingWebhook for Stripe` processes.
+pub const STRIPE_WEBHOOK_EVENTS: [&str; 6] = [
+    "charge.refunded",
+    "charge.dispute.created",
+    "charge.dispute.updated",
+    "charge.dispute.closed",
+    "charge.dispute.funds_withdrawn",
+    "charge.dispute.funds_reinstated",
+];
+
+/// `POST /v1/webhook_endpoints` form body. The endpoint is pinned to the API version the
+/// connector speaks, so its events deserialize with the same shapes as API responses.
+#[derive(Debug, Serialize)]
+pub struct StripeWebhookEndpointRequest {
+    url: Secret<String>,
+    api_version: &'static str,
+    /// `enabled_events[0]`..`enabled_events[5]`: the form encoder takes no sequences.
+    #[serde(flatten)]
+    enabled_events: std::collections::BTreeMap<String, &'static str>,
+}
+
+impl TryFrom<&hyperswitch_domain_models::types::ConnectorWebhookRegisterRouterData>
+    for StripeWebhookEndpointRequest
+{
+    type Error = error_stack::Report<ConnectorError>;
+    fn try_from(
+        item: &hyperswitch_domain_models::types::ConnectorWebhookRegisterRouterData,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self {
+            url: Secret::new(item.request.webhook_url.clone().expose().to_string()),
+            api_version: auth_headers::STRIPE_VERSION,
+            enabled_events: STRIPE_WEBHOOK_EVENTS
+                .iter()
+                .enumerate()
+                .map(|(index, event)| (format!("enabled_events[{index}]"), *event))
+                .collect(),
+        })
+    }
+}
+
+/// The created webhook endpoint. `secret` (the `whsec_` signing secret) is only returned at
+/// creation and never again: it travels as a `Secret` and is stored only as `merchant_secret`.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct StripeWebhookEndpointResponse {
+    pub id: String,
+    pub secret: Option<Secret<String>>,
+}
+
+impl
+    TryFrom<
+        ResponseRouterData<
+            hyperswitch_domain_models::router_flow_types::merchant_connector_webhook_management::ConnectorWebhookRegister,
+            StripeWebhookEndpointResponse,
+            hyperswitch_domain_models::router_request_types::merchant_connector_webhook_management::ConnectorWebhookRegisterRequest,
+            hyperswitch_domain_models::router_response_types::merchant_connector_webhook_management::ConnectorWebhookRegisterResponse,
+        >,
+    > for hyperswitch_domain_models::types::ConnectorWebhookRegisterRouterData
+{
+    type Error = error_stack::Report<ConnectorError>;
+    fn try_from(
+        item: ResponseRouterData<
+            hyperswitch_domain_models::router_flow_types::merchant_connector_webhook_management::ConnectorWebhookRegister,
+            StripeWebhookEndpointResponse,
+            hyperswitch_domain_models::router_request_types::merchant_connector_webhook_management::ConnectorWebhookRegisterRequest,
+            hyperswitch_domain_models::router_response_types::merchant_connector_webhook_management::ConnectorWebhookRegisterResponse,
+        >,
+    ) -> Result<Self, Self::Error> {
+        // Without its signing secret the endpoint's deliveries cannot be verified, so a creation
+        // that does not return one is not a usable registration.
+        let secret = item
+            .response
+            .secret
+            .ok_or(ConnectorError::MissingRequiredField {
+                field_name: "secret".into(),
+            })?;
+        Ok(Self {
+            response: Ok(
+                hyperswitch_domain_models::router_response_types::merchant_connector_webhook_management::ConnectorWebhookRegisterResponse {
+                    identifier: item.data.request.scope.clone(),
+                    connector_webhook_id: Some(item.response.id),
+                    status: common_enums::WebhookRegistrationStatus::Success,
+                    error_code: None,
+                    error_message: None,
+                    metadata: None,
+                    webhook_secret: Some(secret),
+                },
+            ),
+            ..item.data
+        })
+    }
+}
+
 #[cfg(test)]
 mod test_transaction_metadata {
     use hyperswitch_masking::Secret;
@@ -6541,7 +6634,7 @@ mod external_refund_sync_tests {
     /// Real Stripe TEST payment intent 2026-10-05 (secrets redacted): disputed, no refunds.
     const PI2_EXPANDED: &str = r#"{"id":"pi_3UNBOFKMN9YFmEPb00WexzTQ","object":"payment_intent","allowed_payment_method_types":null,"amount":1000,"amount_capturable":0,"amount_details":{"tip":{}},"amount_received":1000,"application":null,"application_fee_amount":null,"automatic_payment_methods":null,"canceled_at":null,"cancellation_reason":null,"capture_method":"automatic","client_secret":"REDACTED","confirmation_method":"automatic","created":1791204791,"currency":"usd","customer":null,"customer_account":null,"description":null,"excluded_payment_method_types":null,"invoice":null,"last_payment_error":null,"latest_charge":{"id":"ch_3UNBOFKMN9YFmEPb0P8XvlDX","object":"charge","amount":1000,"amount_captured":1000,"amount_refunded":0,"amount_updates":[],"application":null,"application_fee":null,"application_fee_amount":null,"balance_transaction":"txn_3UNBOFKMN9YFmEPb0YgQcVZR","billing_details":{"address":{"city":null,"country":null,"line1":null,"line2":null,"postal_code":null,"state":null},"email":null,"name":null,"phone":null,"tax_id":null},"calculated_statement_descriptor":"PXSOL USA, INC.","captured":true,"created":1791204791,"currency":"usd","customer":null,"description":null,"destination":null,"dispute":"du_1UNBOHKMN9YFmEPb3cLJ7Uhs","disputed":true,"failure_balance_transaction":null,"failure_code":null,"failure_message":null,"fraud_details":{},"invoice":null,"livemode":false,"metadata":{},"on_behalf_of":null,"order":null,"outcome":{"advice_code":null,"network_advice_code":null,"network_decline_code":null,"network_status":"approved_by_network","reason":null,"risk_level":"normal","risk_score":47,"seller_message":"Payment complete.","type":"authorized"},"paid":true,"payment_intent":"pi_3UNBOFKMN9YFmEPb00WexzTQ","payment_method":"pm_1UNBOFKMN9YFmEPbktGIqWU7","payment_method_details":{"card":{"amount_authorized":1000,"authorization_code":"210532","brand":"visa","checks":{"address_line1_check":null,"address_postal_code_check":null,"cvc_check":"pass"},"country":"US","electronic_commerce_indicator":"07","exp_month":10,"exp_year":2027,"extended_authorization":{"status":"disabled"},"fingerprint":"AdVjHaIeBVJGlzpP","funding":"credit","incremental_authorization":{"status":"unavailable"},"installments":null,"last4":"0259","mandate":null,"multicapture":{"status":"unavailable"},"network":"visa","network_token":{"used":false},"network_transaction_id":"651008610672977","overcapture":{"maximum_amount_capturable":1000,"status":"unavailable"},"regulated_status":"unregulated","three_d_secure":null,"transaction_link_id":null,"wallet":null},"type":"card"},"radar_options":{},"receipt_email":null,"receipt_number":null,"receipt_url":"https://pay.stripe.com/receipts/REDACTED","refunded":false,"refunds":{"object":"list","data":[],"has_more":false,"total_count":0,"url":"/v1/charges/ch_3UNBOFKMN9YFmEPb0P8XvlDX/refunds"},"review":null,"shipping":null,"source":null,"source_transfer":null,"statement_descriptor":null,"statement_descriptor_suffix":null,"status":"succeeded","transfer_data":null,"transfer_group":null},"livemode":false,"managed_payments":{"enabled":false},"metadata":{},"next_action":null,"on_behalf_of":null,"payment_method":"pm_1UNBOFKMN9YFmEPbktGIqWU7","payment_method_configuration_details":null,"payment_method_options":{"card":{"installments":null,"mandate_options":null,"network":null,"request_three_d_secure":"automatic"}},"payment_method_types":["card"],"payment_record":null,"processing":null,"receipt_email":null,"review":null,"setup_future_usage":null,"shared_payment_granted_token":null,"shipping":null,"source":null,"statement_descriptor":null,"statement_descriptor_suffix":null,"status":"succeeded","transfer_data":null,"transfer_group":null}"#;
 
-    fn router_data<Flow, Req, Res>(request: Req) -> RouterData<Flow, Req, Res> {
+    pub(super) fn router_data<Flow, Req, Res>(request: Req) -> RouterData<Flow, Req, Res> {
         RouterData {
             flow: PhantomData,
             merchant_id: common_utils::id_type::MerchantId::default(),
@@ -7665,5 +7758,298 @@ mod test_stripe_checkout {
             sender_payment_instrument_id: None,
             connector_returned_payment_method_details: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod webhook_registration_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use api_models::merchant_connector_webhook_management::{
+        RegisterConnectorWebhookResponse, Scope, ScopeIdentifier, ScopeType,
+    };
+    use common_utils::request::Method;
+    use hyperswitch_domain_models::{
+        router_flow_types::merchant_connector_webhook_management::ConnectorWebhookRegister,
+        router_request_types::merchant_connector_webhook_management::ConnectorWebhookRegisterRequest,
+        router_response_types::merchant_connector_webhook_management::{
+            ConnectorWebhookRegisterResponse, WebhookRegistrationOutcome,
+        },
+        types::ConnectorWebhookRegisterRouterData,
+    };
+    use hyperswitch_interfaces::{
+        api::{ConnectorSpecifications, WebhookRegister},
+        configs::Connectors,
+        events::connector_api_logs::ConnectorEvent,
+        types::{ConnectorWebhookRegisterType, Response},
+    };
+
+    use super::{external_refund_sync_tests::router_data, *};
+    use crate::connectors::{Adyen, Paypal, Stripe};
+
+    const WEBHOOK_URL: &str =
+        "https://sandbox.hyperswitch.io/webhooks/merchant_1711472421/mca_Kq3bW8nRzP2xYv1T";
+    const ENDPOINT_ID: &str = "we_1Mr5jULkdIwHu7ix1ibLTM0x";
+    const SIGNING_SECRET: &str = "whsec_wRNftLajMZNeslQOP6vEPm4iVx5NlZ6z";
+
+    /// `POST /v1/webhook_endpoints` response, from Stripe's API reference (API 2022-11-15).
+    fn created_endpoint() -> String {
+        format!(
+            r#"{{"id":"{ENDPOINT_ID}","object":"webhook_endpoint","api_version":"2022-11-15","application":null,"created":1680122196,"description":null,"enabled_events":["charge.refunded","charge.dispute.created","charge.dispute.updated","charge.dispute.closed","charge.dispute.funds_withdrawn","charge.dispute.funds_reinstated"],"livemode":false,"metadata":{{}},"secret":"{SIGNING_SECRET}","status":"enabled","url":"{WEBHOOK_URL}"}}"#
+        )
+    }
+
+    fn connectors() -> Connectors {
+        let mut connectors = Connectors::default();
+        connectors.stripe.base_url = "https://api.stripe.com/".to_string();
+        connectors
+    }
+
+    fn register_data() -> ConnectorWebhookRegisterRouterData {
+        router_data(ConnectorWebhookRegisterRequest {
+            scope: ScopeIdentifier::NotSpecific,
+            webhook_url: Secret::new(Url::parse(WEBHOOK_URL).unwrap()),
+            base_url: Url::parse("https://api.stripe.com/v1/webhook_endpoints").unwrap(),
+        })
+    }
+
+    fn response(body: &str, status_code: u16) -> Response {
+        Response {
+            headers: None,
+            response: bytes::Bytes::from(body.to_owned()),
+            status_code,
+        }
+    }
+
+    fn handle(
+        body: &str,
+        event: Option<&mut ConnectorEvent>,
+    ) -> Result<ConnectorWebhookRegisterRouterData, error_stack::Report<ConnectorError>> {
+        ConnectorWebhookRegisterType::handle_response(
+            Stripe::new(),
+            &register_data(),
+            event,
+            response(body, 200),
+        )
+    }
+
+    fn connector_event() -> ConnectorEvent {
+        ConnectorEvent::new(
+            common_utils::id_type::TenantId::try_from_string("public".to_string()).unwrap(),
+            "stripe".to_string(),
+            "ConnectorWebhookRegister",
+            serde_json::json!({}),
+            "https://api.stripe.com/v1/webhook_endpoints".to_string(),
+            Method::Post,
+            "pay_1".to_string(),
+            common_utils::id_type::MerchantId::default(),
+            None,
+            0,
+            None,
+            None,
+            None,
+            200,
+            common_enums::EventDestination::Connector,
+            common_enums::EventExecutionMode::Primary,
+        )
+    }
+
+    /// The API response the core builds for a scope-based registration, from these results.
+    fn api_response(outcome: &WebhookRegistrationOutcome) -> RegisterConnectorWebhookResponse {
+        RegisterConnectorWebhookResponse {
+            event_type: None,
+            connector_webhook_id: None,
+            webhook_registration_status: None,
+            error_code: None,
+            error_message: None,
+            secret_generation_status: None,
+            secret_error: None,
+            scope_type: Some(ScopeType::NotSpecific),
+            requested: Some(vec![ScopeIdentifier::NotSpecific]),
+            results: Some(vec![outcome.result.clone()]),
+        }
+    }
+
+    #[test]
+    fn the_endpoint_is_created_at_stripes_webhook_endpoints_api() {
+        assert_eq!(
+            Stripe::new()
+                .get_webhook_registration_plan(&Scope::NotSpecific, &connectors())
+                .unwrap(),
+            vec![(
+                ScopeIdentifier::NotSpecific,
+                "https://api.stripe.com/v1/webhook_endpoints".to_string()
+            )]
+        );
+        assert!(Stripe::new()
+            .get_webhook_registration_plan(
+                &Scope::EventTypes(vec![common_enums::EventType::DisputeOpened]),
+                &connectors()
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn the_request_subscribes_refunds_and_disputes_on_the_connector_api_version() {
+        let data = register_data();
+        let request =
+            ConnectorWebhookRegisterType::build_request(Stripe::new(), &data, &connectors())
+                .unwrap()
+                .unwrap();
+        assert_eq!(request.url, "https://api.stripe.com/v1/webhook_endpoints");
+        assert_eq!(request.method, Method::Post);
+
+        let headers: Vec<(String, String)> =
+            ConnectorWebhookRegisterType::get_headers(Stripe::new(), &data, &connectors())
+                .unwrap()
+                .into_iter()
+                .map(|(name, value)| (name, value.into_inner()))
+                .collect();
+        assert!(headers.contains(&(
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string()
+        )));
+        assert!(headers.contains(&("Authorization".to_string(), "Bearer sk_test".to_string())));
+        assert!(headers.contains(&("stripe-version".to_string(), "2022-11-15".to_string())));
+
+        let body =
+            ConnectorWebhookRegisterType::get_request_body(Stripe::new(), &data, &connectors())
+                .unwrap()
+                .get_inner_value()
+                .expose();
+        assert_eq!(
+            body,
+            "url=https%3A%2F%2Fsandbox.hyperswitch.io%2Fwebhooks%2Fmerchant_1711472421%2Fmca_Kq3bW8nRzP2xYv1T\
+             &api_version=2022-11-15\
+             &enabled_events%5B0%5D=charge.refunded\
+             &enabled_events%5B1%5D=charge.dispute.created\
+             &enabled_events%5B2%5D=charge.dispute.updated\
+             &enabled_events%5B3%5D=charge.dispute.closed\
+             &enabled_events%5B4%5D=charge.dispute.funds_withdrawn\
+             &enabled_events%5B5%5D=charge.dispute.funds_reinstated"
+        );
+    }
+
+    #[test]
+    fn a_created_endpoint_hands_its_signing_secret_only_to_merchant_secret() {
+        let data = handle(&created_endpoint(), None).unwrap();
+        let registered = data.response.clone().unwrap();
+        assert_eq!(
+            registered.status,
+            common_enums::WebhookRegistrationStatus::Success
+        );
+        assert_eq!(
+            registered.connector_webhook_id.as_deref(),
+            Some(ENDPOINT_ID)
+        );
+        assert!(registered.metadata.is_none());
+
+        let outcome = WebhookRegistrationOutcome::from_connector_response(
+            ScopeIdentifier::NotSpecific,
+            data.response,
+        );
+        assert_eq!(
+            outcome.webhook_secret.clone().unwrap().expose(),
+            SIGNING_SECRET
+        );
+        assert!(outcome.metadata.is_none());
+        assert_eq!(
+            outcome.result.connector_webhook_id.as_deref(),
+            Some(ENDPOINT_ID)
+        );
+
+        let api_response = api_response(&outcome);
+        let serialized = serde_json::to_string(&api_response).unwrap();
+        assert!(serialized.contains(ENDPOINT_ID));
+        assert!(serialized.contains(r#""status":"Success""#));
+        assert!(!serialized.contains(SIGNING_SECRET));
+        assert!(!format!("{api_response:?}").contains(SIGNING_SECRET));
+        assert!(!format!("{outcome:?}").contains(SIGNING_SECRET));
+        assert!(!format!("{registered:?}").contains(SIGNING_SECRET));
+    }
+
+    #[test]
+    fn the_connector_event_records_the_created_endpoint_without_its_secret() {
+        let mut event = connector_event();
+        handle(&created_endpoint(), Some(&mut event)).unwrap();
+        let logged = serde_json::to_string(&event).unwrap();
+        assert!(logged.contains(ENDPOINT_ID));
+        assert!(!logged.contains(SIGNING_SECRET));
+    }
+
+    #[test]
+    fn a_created_endpoint_without_a_secret_is_not_a_registration() {
+        let without_secret =
+            created_endpoint().replace(&format!(r#""secret":"{SIGNING_SECRET}","#), "");
+        assert!(!without_secret.contains("secret"));
+        assert!(handle(&without_secret, None).is_err());
+    }
+
+    #[test]
+    fn a_stripe_error_fails_the_registration_with_its_code_and_message() {
+        let body = r#"{"error":{"code":"url_invalid","doc_url":"https://stripe.com/docs/error-codes/url-invalid","message":"Invalid URL: sandbox.hyperswitch.io/webhooks. URLs must begin with http or https.","param":"url","request_log_url":"https://dashboard.stripe.com/test/logs/req_Hb3kQ9xZ2Lm1Pv?t=1680122196","type":"invalid_request_error"}}"#;
+        let error = ConnectorWebhookRegisterType::get_error_response(
+            Stripe::new(),
+            response(body, 400),
+            None,
+        )
+        .unwrap();
+        assert_eq!(error.code, "url_invalid");
+        assert_eq!(
+            error.message,
+            "Invalid URL: sandbox.hyperswitch.io/webhooks. URLs must begin with http or https."
+        );
+
+        let outcome = WebhookRegistrationOutcome::from_connector_response(
+            ScopeIdentifier::NotSpecific,
+            Err(error),
+        );
+        assert_eq!(
+            outcome.result.status,
+            common_enums::WebhookRegistrationStatus::Failure
+        );
+        assert!(outcome.result.connector_webhook_id.is_none());
+        let failure = outcome.result.error.unwrap();
+        assert_eq!(failure.code, "url_invalid");
+        assert!(failure.message.starts_with("Invalid URL"));
+        assert!(outcome.webhook_secret.is_none());
+    }
+
+    /// Adyen shares the registration outcome: it still registers without a secret of its own and
+    /// gets one from its GenerateSecret flow; Stripe and PayPal return theirs on registration.
+    #[test]
+    fn adyen_keeps_generating_its_secret_after_registering() {
+        assert!(Adyen::new().requires_webhook_secret_generation());
+        assert!(!Stripe::new().requires_webhook_secret_generation());
+        assert!(!Paypal::new().requires_webhook_secret_generation());
+
+        let body = r#"{"id":"WBHK42CLH22322165NRF8B2K7Z2QJ7","type":"standard","url":"https://sandbox.hyperswitch.io/webhooks/merchant_1711472421/mca_Kq3bW8nRzP2xYv1T","username":"","hasPassword":false,"active":true,"communicationFormat":"json","acceptsExpiredCertificate":false,"acceptsSelfSignedCertificate":false,"acceptsUntrustedRootCertificate":false,"populateSoapActionHeader":false,"hasError":false}"#;
+        let data: RouterData<
+            ConnectorWebhookRegister,
+            ConnectorWebhookRegisterRequest,
+            ConnectorWebhookRegisterResponse,
+        > = ConnectorWebhookRegisterType::handle_response(
+            Adyen::new(),
+            &register_data(),
+            None,
+            response(body, 200),
+        )
+        .unwrap();
+        let registered = data.response.clone().unwrap();
+        assert_eq!(
+            registered.connector_webhook_id.as_deref(),
+            Some("WBHK42CLH22322165NRF8B2K7Z2QJ7")
+        );
+        assert!(registered.webhook_secret.is_none());
+
+        let outcome = WebhookRegistrationOutcome::from_connector_response(
+            ScopeIdentifier::NotSpecific,
+            data.response,
+        );
+        assert_eq!(
+            outcome.result.status,
+            common_enums::WebhookRegistrationStatus::Success
+        );
+        assert!(outcome.webhook_secret.is_none());
     }
 }
