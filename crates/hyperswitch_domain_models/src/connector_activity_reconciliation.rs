@@ -134,6 +134,12 @@ pub fn plan_refund_reconciliation(
     plan_refund_reconciliation_for_payment(existing_refunds, reported_refunds, connector_name, None)
 }
 
+/// How long after it was created an unconfirmed refund of Hyperswitch may still be on its
+/// way to the connector. Rule (b') leaves younger ones alone: if the call then fails, a link
+/// would leave a failed refund carrying the reported connector refund id, and the refund the
+/// connector reports would never be recorded. Mirrors the merchant side's 600 s race guard.
+pub const UNCONFIRMED_REFUND_IN_FLIGHT_WINDOW: time::Duration = time::Duration::minutes(10);
+
 /// Whether an existing refund already took money out of the payment (or is about
 /// to): the ones that count against the refundable total of a balance refund.
 ///
@@ -142,7 +148,10 @@ pub fn plan_refund_reconciliation(
 /// twice. The consequence is that such a refund BLOCKS the balance refund until it
 /// resolves: while it is `Pending` the balance refund is a no-op, and it stays `Pending`
 /// until its own refund sync (RSync) resolves it. If it ends in `Failure` it stops
-/// counting and the next payment sync reports the balance again.
+/// counting and the next payment sync reports the balance again. The exception is an
+/// unconfirmed one (no `connector_refund_id`) that is exactly what the report adds over
+/// the confirmed refunds: the report is linked to it instead (rule (b') in
+/// [`plan_refund_reconciliation_for_payment`]).
 fn is_counted_against_balance(status: common_enums::enums::RefundStatus) -> bool {
     matches!(
         status,
@@ -166,7 +175,12 @@ fn is_counted_against_balance(status: common_enums::enums::RefundStatus) -> bool
 /// The `amount` of a balance refund is ignored: it is always recomputed as above, so a
 /// connector may leave it at any value (Payway sends the payment amount for reference).
 /// A Pending/ManualReview refund of Hyperswitch counts against the balance (see
-/// `is_counted_against_balance`), so it blocks the balance refund until it resolves.
+/// `is_counted_against_balance`), so it blocks the balance refund until it resolves,
+/// except (b'): an unconfirmed one (no `connector_refund_id`, its connector call never
+/// answered, created more than [`UNCONFIRMED_REFUND_IN_FLIGHT_WINDOW`] ago) whose amount is
+/// exactly the balance over the confirmed refunds (Success, or Pending/ManualReview the
+/// connector acknowledged) is the refund being reported, and is linked to it. On a tie the
+/// oldest is linked, as in rule (b). Without an exact match nothing changes.
 ///
 /// A refund flagged `amount_is_cumulative_total` (a connector that reports how much of the
 /// payment was refunded so far, e.g. Payway before the batch close) works the same way
@@ -182,6 +196,24 @@ pub fn plan_refund_reconciliation_for_payment(
     reported_refunds: &[ConnectorReportedRefund],
     connector_name: &str,
     payment_total: Option<MinorUnit>,
+) -> Vec<RefundReconciliationAction> {
+    plan_refund_reconciliation_for_payment_at(
+        existing_refunds,
+        reported_refunds,
+        connector_name,
+        payment_total,
+        common_utils::date_time::now(),
+    )
+}
+
+/// [`plan_refund_reconciliation_for_payment`] at a given `now`, which rule (b') measures the
+/// age of an unconfirmed refund against.
+pub fn plan_refund_reconciliation_for_payment_at(
+    existing_refunds: &[ExistingRefundView],
+    reported_refunds: &[ConnectorReportedRefund],
+    connector_name: &str,
+    payment_total: Option<MinorUnit>,
+    now: time::PrimitiveDateTime,
 ) -> Vec<RefundReconciliationAction> {
     let mut actions = Vec::new();
     let mut planned_creates_total: i64 = 0;
@@ -224,6 +256,44 @@ pub fn plan_refund_reconciliation_for_payment(
         };
         let amount = match cumulative_total {
             Some(cumulative_total) => {
+                // (b') an unconfirmed Pending/ManualReview refund of Hyperswitch (no connector
+                // refund id: its connector call never answered) that is exactly what this report
+                // adds over the confirmed refunds is the refund being reported: link it. Left
+                // alone it would count against the balance and block the report forever on a
+                // connector without a refund sync to resolve it (Payway).
+                let confirmed: i64 = existing_refunds
+                    .iter()
+                    .filter(|refund| {
+                        refund.status == common_enums::enums::RefundStatus::Success
+                            || (is_counted_against_balance(refund.status)
+                                && (refund.connector_refund_id.is_some()
+                                    || consumed_link_candidates
+                                        .contains(refund.refund_id.as_str())))
+                    })
+                    .map(|refund| refund.amount.get_amount_as_i64())
+                    .sum();
+                let over_confirmed =
+                    cumulative_total.get_amount_as_i64() - confirmed - planned_creates_total;
+                let unconfirmed_match = existing_refunds
+                    .iter()
+                    .filter(|refund| {
+                        refund.connector_refund_id.is_none()
+                            && is_non_terminal_refund_status(refund.status)
+                            && refund.amount.get_amount_as_i64() == over_confirmed
+                            && refund.created_at + UNCONFIRMED_REFUND_IN_FLIGHT_WINDOW <= now
+                            && !consumed_link_candidates.contains(refund.refund_id.as_str())
+                    })
+                    .min_by_key(|refund| refund.created_at);
+                if let Some(existing) = unconfirmed_match.filter(|_| over_confirmed > 0) {
+                    consumed_link_candidates.insert(existing.refund_id.as_str());
+                    actions.push(RefundReconciliationAction::Link {
+                        refund_id: existing.refund_id.clone(),
+                        connector_refund_id: reported.connector_refund_id.clone(),
+                        status: reported.status,
+                    });
+                    continue;
+                }
+
                 let already_refunded: i64 = existing_refunds
                     .iter()
                     .filter(|refund| is_counted_against_balance(refund.status))
@@ -791,8 +861,20 @@ mod tests {
         assert_eq!(plan_balance(&existing, 10_000), vec![balance_create(7_000)]);
     }
 
+    fn balance_link(refund_id: &str) -> RefundReconciliationAction {
+        RefundReconciliationAction::Link {
+            refund_id: refund_id.to_string(),
+            connector_refund_id: "annulment_77".to_string(),
+            status: RefundStatus::Success,
+        }
+    }
+
+    /// A refund initiated through Hyperswitch whose connector call timed out stays Pending
+    /// with no connector refund id; Payway has no refund sync to resolve it. When the
+    /// connector then reports the payment refunded in full, that refund is the one it
+    /// reports: it is linked (and so resolved), not left blocking the balance forever.
     #[test]
-    fn balance_refund_is_a_no_op_when_a_pending_refund_covers_the_total() {
+    fn balance_refund_links_the_unconfirmed_pending_refund_that_covers_the_total() {
         let existing = vec![existing_refund(
             "ref_1",
             None,
@@ -800,7 +882,7 @@ mod tests {
             10_000,
             dt(1),
         )];
-        assert!(plan_balance(&existing, 10_000).is_empty());
+        assert_eq!(plan_balance(&existing, 10_000), vec![balance_link("ref_1")]);
         let manual_review = vec![existing_refund(
             "ref_2",
             None,
@@ -808,7 +890,131 @@ mod tests {
             10_000,
             dt(1),
         )];
-        assert!(plan_balance(&manual_review, 10_000).is_empty());
+        assert_eq!(
+            plan_balance(&manual_review, 10_000),
+            vec![balance_link("ref_2")]
+        );
+    }
+
+    #[test]
+    fn balance_refund_links_the_unconfirmed_pending_refund_that_covers_the_rest() {
+        let existing = vec![
+            existing_refund("ref_1", Some("5"), RefundStatus::Success, 3_000, dt(1)),
+            existing_refund("ref_2", None, RefundStatus::Pending, 7_000, dt(2)),
+        ];
+        assert_eq!(plan_balance(&existing, 10_000), vec![balance_link("ref_2")]);
+    }
+
+    /// A Pending refund the connector already acknowledged (it has a connector refund id)
+    /// is in progress at the connector, not unconfirmed: it still blocks the balance until
+    /// its own status update resolves it.
+    #[test]
+    fn balance_refund_is_still_blocked_by_a_pending_refund_the_connector_acknowledged() {
+        let existing = vec![existing_refund(
+            "ref_1",
+            Some("5"),
+            RefundStatus::Pending,
+            10_000,
+            dt(1),
+        )];
+        assert!(plan_balance(&existing, 10_000).is_empty());
+    }
+
+    /// A refund created moments ago may still be on its way to the connector: if its call
+    /// then fails, the link would leave a failed refund carrying the connector's refund id,
+    /// and the refund the connector reports would never be recorded. It is not linked until
+    /// it is older than the in-flight window, and blocks the balance meanwhile, as before.
+    #[test]
+    fn balance_refund_does_not_link_an_unconfirmed_refund_that_may_still_be_in_flight() {
+        let now = dt(20);
+        let plan_at = |existing: &[ExistingRefundView]| {
+            plan_refund_reconciliation_for_payment_at(
+                existing,
+                &[balance_refund("annulment_77", RefundStatus::Success)],
+                "payway",
+                Some(MinorUnit::new(10_000)),
+                now,
+            )
+        };
+        let in_flight = vec![existing_refund(
+            "ref_1",
+            None,
+            RefundStatus::Pending,
+            10_000,
+            now - time::Duration::minutes(5),
+        )];
+        assert!(plan_at(&in_flight).is_empty());
+        let settled = vec![existing_refund(
+            "ref_1",
+            None,
+            RefundStatus::Pending,
+            10_000,
+            now - time::Duration::minutes(11),
+        )];
+        assert_eq!(plan_at(&settled), vec![balance_link("ref_1")]);
+    }
+
+    /// A Success refund counts as confirmed even without a connector refund id: it took its
+    /// money, so only the rest of the balance can match an unconfirmed refund.
+    #[test]
+    fn balance_refund_counts_a_succeeded_refund_without_connector_refund_id_as_confirmed() {
+        let over = vec![
+            existing_refund("ref_1", None, RefundStatus::Success, 3_000, dt(1)),
+            existing_refund("ref_2", None, RefundStatus::Pending, 10_000, dt(2)),
+        ];
+        assert!(plan_balance(&over, 10_000).is_empty());
+        let rest = vec![
+            existing_refund("ref_1", None, RefundStatus::Success, 3_000, dt(1)),
+            existing_refund("ref_2", None, RefundStatus::Pending, 7_000, dt(2)),
+        ];
+        assert_eq!(plan_balance(&rest, 10_000), vec![balance_link("ref_2")]);
+    }
+
+    /// Two unconfirmed refunds that each match the balance (the same refund asked twice):
+    /// only one can have executed, and the oldest is linked, as in rule (b). The other stays
+    /// Pending and keeps counting, so nothing more is created.
+    #[test]
+    fn balance_refund_links_the_oldest_of_two_matching_unconfirmed_refunds() {
+        let existing = vec![
+            existing_refund("ref_new", None, RefundStatus::Pending, 10_000, dt(3)),
+            existing_refund("ref_old", None, RefundStatus::Pending, 10_000, dt(2)),
+        ];
+        assert_eq!(
+            plan_balance(&existing, 10_000),
+            vec![balance_link("ref_old")]
+        );
+    }
+
+    /// Two unconfirmed refunds that only add up to the balance together: it is not known
+    /// whether both executed, so nothing is linked, as before.
+    #[test]
+    fn balance_refund_is_still_blocked_by_two_unconfirmed_pending_refunds() {
+        let existing = vec![
+            existing_refund("ref_1", None, RefundStatus::Pending, 4_000, dt(1)),
+            existing_refund("ref_2", None, RefundStatus::Pending, 6_000, dt(2)),
+        ];
+        assert!(plan_balance(&existing, 10_000).is_empty());
+    }
+
+    /// The unconfirmed refund must be exactly what the report adds over the confirmed
+    /// refunds; a pending refund of another amount keeps the previous behavior.
+    #[test]
+    fn balance_refund_does_not_link_an_unconfirmed_refund_of_another_amount() {
+        let over = vec![
+            existing_refund("ref_1", Some("5"), RefundStatus::Success, 3_000, dt(1)),
+            existing_refund("ref_2", None, RefundStatus::Pending, 9_000, dt(2)),
+        ];
+        assert!(plan_balance(&over, 10_000).is_empty());
+        // Smaller than the balance: the remainder is created and the pending one is left
+        // alone, exactly as before this rule.
+        let smaller = vec![existing_refund(
+            "ref_1",
+            None,
+            RefundStatus::Pending,
+            3_000,
+            dt(1),
+        )];
+        assert_eq!(plan_balance(&smaller, 10_000), vec![balance_create(7_000)]);
     }
 
     #[test]
@@ -958,10 +1164,29 @@ mod tests {
     }
 
     #[test]
-    fn cumulative_total_is_blocked_by_a_pending_own_refund() {
+    fn cumulative_total_links_the_unconfirmed_pending_refund_it_stands_for() {
         let existing = vec![existing_refund(
             "ref_1",
             None,
+            RefundStatus::Pending,
+            3_000,
+            dt(1),
+        )];
+        assert_eq!(
+            plan_cumulative(&existing, "partial_77_3000", 3_000),
+            vec![RefundReconciliationAction::Link {
+                refund_id: "ref_1".to_string(),
+                connector_refund_id: "partial_77_3000".to_string(),
+                status: RefundStatus::Success,
+            }]
+        );
+    }
+
+    #[test]
+    fn cumulative_total_is_still_blocked_by_a_pending_refund_the_connector_acknowledged() {
+        let existing = vec![existing_refund(
+            "ref_1",
+            Some("5"),
             RefundStatus::Pending,
             3_000,
             dt(1),
