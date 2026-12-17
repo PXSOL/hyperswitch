@@ -7272,6 +7272,7 @@ impl
                 error_code: None,
                 error_message: None,
                 metadata: None,
+                webhook_secret: None,
             }),
             ..item.data
         })

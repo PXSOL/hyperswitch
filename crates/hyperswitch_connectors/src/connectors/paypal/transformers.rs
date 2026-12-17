@@ -4818,7 +4818,10 @@ pub enum DisputeStatus {
 
 #[derive(Deserialize, Debug, Serialize)]
 pub struct DisputeOutcome {
-    pub outcome_code: OutcomeCode,
+    /// Optional in PayPal's `dispute_outcome` definition, so a resolved dispute without it
+    /// still parses (and is not processed, see [`PaypalDisputeEventResource::resolved_event`]).
+    #[serde(default)]
+    pub outcome_code: Option<OutcomeCode>,
 }
 
 #[derive(Deserialize, Debug, Serialize)]
@@ -4828,8 +4831,13 @@ pub enum OutcomeCode {
     ResolvedSellerFavour,
     ResolvedWithPayout,
     CanceledByBuyer,
+    // `rename_all` would turn these all-caps names into `A_C_C_E_P_T_E_D` and so on, which
+    // PayPal never sends.
+    #[serde(rename = "ACCEPTED")]
     ACCEPTED,
+    #[serde(rename = "DENIED")]
     DENIED,
+    #[serde(rename = "NONE")]
     NONE,
     #[serde(other)]
     Unknown,
@@ -4947,9 +4955,62 @@ pub struct PaypalWebooksEventType {
     pub event_type: PaypalWebhookEventType,
 }
 
+/// A dispute webhook as far as its event type needs it. PayPal sends the dispute as the
+/// `resource`, so its status is `resource.status` and a resolved dispute's outcome is
+/// `resource.dispute_outcome.outcome_code`. The other dispute fields are not required here:
+/// `get_dispute_details` validates them.
+#[derive(Deserialize, Debug)]
+pub struct PaypalDisputeEventBody {
+    pub resource: PaypalDisputeEventResource,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct PaypalDisputeEventResource {
+    #[serde(default)]
+    pub status: Option<DisputeStatus>,
+    #[serde(default)]
+    pub dispute_outcome: Option<DisputeOutcome>,
+}
+
+impl PaypalDisputeEventResource {
+    /// The event of a resolved dispute, by its outcome code. Without an outcome there is no
+    /// won/lost to record, so the webhook is acknowledged and not processed.
+    pub fn resolved_event(self) -> IncomingWebhookEvent {
+        self.dispute_outcome
+            .and_then(|outcome| outcome.outcome_code)
+            .map_or(
+                IncomingWebhookEvent::EventNotSupported,
+                IncomingWebhookEvent::from,
+            )
+    }
+
+    /// The event of a `CUSTOMER.DISPUTE.UPDATED` webhook, by the dispute's status
+    /// (https://developer.paypal.com/docs/api/customer-disputes/v1/, `status`).
+    ///
+    /// Every status before `RESOLVED` is an open dispute. `UNDER_REVIEW` is not mapped to
+    /// challenged on purpose: PayPal moves a dispute from `UNDER_REVIEW` back to
+    /// `WAITING_FOR_SELLER_RESPONSE` or `WAITING_FOR_BUYER_RESPONSE` when it asks for more
+    /// evidence (see the `require-evidence` endpoint in the same reference), and core rejects
+    /// challenged -> opened within a stage, which would fail that webhook on every retry. The
+    /// PayPal status is still recorded as the dispute's `connector_status`.
+    pub fn updated_event(self) -> IncomingWebhookEvent {
+        match self.status {
+            Some(
+                DisputeStatus::Open
+                | DisputeStatus::WaitingForBuyerResponse
+                | DisputeStatus::WaitingForSellerResponse
+                | DisputeStatus::UnderReview
+                | DisputeStatus::Other,
+            ) => IncomingWebhookEvent::DisputeOpened,
+            Some(DisputeStatus::Resolved) => self.resolved_event(),
+            Some(DisputeStatus::Unknown) | None => IncomingWebhookEvent::EventNotSupported,
+        }
+    }
+}
+
 pub(crate) fn get_payapl_webhooks_event(
     event: PaypalWebhookEventType,
-    outcome: Option<OutcomeCode>,
+    dispute: Option<PaypalDisputeEventResource>,
 ) -> IncomingWebhookEvent {
     match event {
         PaypalWebhookEventType::PaymentCaptureCompleted
@@ -4964,19 +5025,21 @@ pub(crate) fn get_payapl_webhooks_event(
             IncomingWebhookEvent::PaymentIntentFailure
         }
         PaypalWebhookEventType::PaymentCaptureRefunded => IncomingWebhookEvent::RefundSuccess,
-        PaypalWebhookEventType::CustomerDisputeCreated => IncomingWebhookEvent::DisputeOpened,
-        PaypalWebhookEventType::RiskDisputeCreated => IncomingWebhookEvent::DisputeAccepted,
-        PaypalWebhookEventType::CustomerDisputeResolved => {
-            if let Some(outcome_code) = outcome {
-                IncomingWebhookEvent::from(outcome_code)
-            } else {
-                IncomingWebhookEvent::EventNotSupported
-            }
-        }
+        // A risk dispute is a new dispute (e.g. an unauthorised transaction), not one the
+        // merchant accepted.
+        PaypalWebhookEventType::CustomerDisputeCreated
+        | PaypalWebhookEventType::RiskDisputeCreated => IncomingWebhookEvent::DisputeOpened,
+        PaypalWebhookEventType::CustomerDisputeResolved => dispute.map_or(
+            IncomingWebhookEvent::EventNotSupported,
+            PaypalDisputeEventResource::resolved_event,
+        ),
+        PaypalWebhookEventType::CustomerDisputedUpdated => dispute.map_or(
+            IncomingWebhookEvent::EventNotSupported,
+            PaypalDisputeEventResource::updated_event,
+        ),
         PaypalWebhookEventType::PaymentAuthorizationCreated
         | PaypalWebhookEventType::PaymentAuthorizationVoided
         | PaypalWebhookEventType::CheckoutOrderApproved
-        | PaypalWebhookEventType::CustomerDisputedUpdated
         | PaypalWebhookEventType::Unknown => IncomingWebhookEvent::EventNotSupported,
         #[cfg(feature = "payouts")]
         PaypalWebhookEventType::PayoutsBatchSuccess
@@ -4998,15 +5061,22 @@ pub(crate) fn get_payapl_webhooks_event(
     }
 }
 
+/// A resolved dispute's outcome, per the `dispute_outcome_code` definition in
+/// https://developer.paypal.com/docs/api/customer-disputes/v1/.
 impl From<OutcomeCode> for IncomingWebhookEvent {
     fn from(outcome_code: OutcomeCode) -> Self {
         match outcome_code {
-            OutcomeCode::ResolvedBuyerFavour => Self::DisputeLost,
-            OutcomeCode::ResolvedSellerFavour => Self::DisputeWon,
+            // `ACCEPTED` and `DENIED` are deprecated since v1.8 in favour of
+            // `RESOLVED_BUYER_FAVOUR` and `RESOLVED_SELLER_FAVOUR` respectively.
+            OutcomeCode::ResolvedBuyerFavour | OutcomeCode::ACCEPTED => Self::DisputeLost,
+            OutcomeCode::ResolvedSellerFavour | OutcomeCode::DENIED => Self::DisputeWon,
             OutcomeCode::CanceledByBuyer => Self::DisputeCancelled,
-            OutcomeCode::ACCEPTED => Self::DisputeAccepted,
-            OutcomeCode::DENIED => Self::DisputeCancelled,
+            // Closed without a decision because another dispute was opened for the same
+            // transaction.
             OutcomeCode::NONE => Self::DisputeCancelled,
+            // "PayPal provided the merchant or customer with protection and the case is
+            // resolved": the docs do not say which party PayPal paid, so neither won nor lost
+            // can be derived. The dispute keeps its last status.
             OutcomeCode::ResolvedWithPayout | OutcomeCode::Unknown => Self::EventNotSupported,
         }
     }
@@ -5522,6 +5592,98 @@ fn get_paypal_error_message(error_code: &str) -> Option<&str> {
         "PPVE" | "RESPONSE_PPVE" => Some("VALIDATION_ERROR."),
         "PPVT" | "RESPONSE_PPVT" => Some("VIRTUAL_TERMINAL_UNSUPPORTED."),
         _ => None,
+    }
+}
+
+/// Events a registered PayPal webhook delivers: the dispute life cycle only. Payment events are
+/// not subscribed by this registration.
+pub const PAYPAL_DISPUTE_WEBHOOK_EVENTS: [&str; 4] = [
+    "CUSTOMER.DISPUTE.CREATED",
+    "CUSTOMER.DISPUTE.UPDATED",
+    "CUSTOMER.DISPUTE.RESOLVED",
+    "RISK.DISPUTE.CREATED",
+];
+
+/// `POST /v1/notifications/webhooks` body.
+#[derive(Debug, Serialize)]
+pub struct PaypalWebhookCreateRequest {
+    url: Secret<String>,
+    event_types: Vec<PaypalWebhookEventName>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PaypalWebhookEventName {
+    name: &'static str,
+}
+
+impl TryFrom<&hyperswitch_domain_models::types::ConnectorWebhookRegisterRouterData>
+    for PaypalWebhookCreateRequest
+{
+    type Error = error_stack::Report<errors::ConnectorError>;
+    fn try_from(
+        item: &hyperswitch_domain_models::types::ConnectorWebhookRegisterRouterData,
+    ) -> Result<Self, Self::Error> {
+        // With partner credentials the access token belongs to the shared partner app, so the
+        // webhook would be created there (one app, at most 10 webhooks, every partner merchant's
+        // disputes) instead of on the merchant's own REST app: refuse before calling PayPal.
+        match PaypalAuthType::try_from(&item.connector_auth_type)?.get_credentials()? {
+            PaypalConnectorCredentials::StandardIntegration(_) => {}
+            PaypalConnectorCredentials::PartnerIntegration(_) => {
+                Err(errors::ConnectorError::NotSupported {
+                    message: "Webhook registration with partner credentials".to_string(),
+                    connector: "Paypal".into(),
+                })?
+            }
+        }
+        Ok(Self {
+            url: Secret::new(item.request.webhook_url.clone().expose().to_string()),
+            event_types: PAYPAL_DISPUTE_WEBHOOK_EVENTS
+                .iter()
+                .map(|name| PaypalWebhookEventName { name })
+                .collect(),
+        })
+    }
+}
+
+/// The created webhook. Its `id` is what verify-webhook-signature checks deliveries against.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PaypalWebhookCreateResponse {
+    pub id: String,
+}
+
+impl
+    TryFrom<
+        ResponseRouterData<
+            hyperswitch_domain_models::router_flow_types::merchant_connector_webhook_management::ConnectorWebhookRegister,
+            PaypalWebhookCreateResponse,
+            hyperswitch_domain_models::router_request_types::merchant_connector_webhook_management::ConnectorWebhookRegisterRequest,
+            hyperswitch_domain_models::router_response_types::merchant_connector_webhook_management::ConnectorWebhookRegisterResponse,
+        >,
+    > for hyperswitch_domain_models::types::ConnectorWebhookRegisterRouterData
+{
+    type Error = error_stack::Report<errors::ConnectorError>;
+    fn try_from(
+        item: ResponseRouterData<
+            hyperswitch_domain_models::router_flow_types::merchant_connector_webhook_management::ConnectorWebhookRegister,
+            PaypalWebhookCreateResponse,
+            hyperswitch_domain_models::router_request_types::merchant_connector_webhook_management::ConnectorWebhookRegisterRequest,
+            hyperswitch_domain_models::router_response_types::merchant_connector_webhook_management::ConnectorWebhookRegisterResponse,
+        >,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self {
+            response: Ok(
+                hyperswitch_domain_models::router_response_types::merchant_connector_webhook_management::ConnectorWebhookRegisterResponse {
+                    identifier: item.data.request.scope.clone(),
+                    connector_webhook_id: Some(item.response.id.clone()),
+                    status: common_enums::WebhookRegistrationStatus::Success,
+                    error_code: None,
+                    error_message: None,
+                    metadata: None,
+                    webhook_secret: Some(Secret::new(item.response.id)),
+                },
+            ),
+            ..item.data
+        })
     }
 }
 
@@ -7157,5 +7319,282 @@ mod bcdc_tests {
                 }}
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod webhook_registration_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use api_models::merchant_connector_webhook_management::{Scope, ScopeIdentifier};
+    use common_utils::request::Method;
+    use hyperswitch_domain_models::{
+        router_data::AccessToken,
+        router_request_types::merchant_connector_webhook_management::ConnectorWebhookRegisterRequest,
+        router_response_types::merchant_connector_webhook_management::WebhookRegistrationOutcome,
+        types::ConnectorWebhookRegisterRouterData,
+    };
+    use hyperswitch_interfaces::{
+        api::ConnectorSpecifications,
+        configs::Connectors,
+        types::{ConnectorWebhookRegisterType, Response},
+    };
+    use serde_json::json;
+
+    use super::{external_refund_sync_tests::router_data, *};
+    use crate::connectors::Paypal;
+
+    const WEBHOOK_URL: &str =
+        "https://sandbox.hyperswitch.io/webhooks/merchant_1711472421/mca_Vb7nQ2kRtY5sLp9X";
+    const WEBHOOK_ID: &str = "0EH40505U7160970P";
+    const ACCESS_TOKEN: &str = "A21AAFEpH4PsADK7qSS7pSRsgzfENtu-Q1ysgEDVDESseMHBYXVJYE8ovjj68elIDy8nF26AwPhfXTIeWAZHSLIsQkSYz9ifg";
+
+    fn connectors() -> Connectors {
+        let mut connectors = Connectors::default();
+        connectors.paypal.base_url = "https://api-m.sandbox.paypal.com/".to_string();
+        connectors
+    }
+
+    fn register_data() -> ConnectorWebhookRegisterRouterData {
+        let mut data = router_data(ConnectorWebhookRegisterRequest {
+            scope: ScopeIdentifier::NotSpecific,
+            webhook_url: Secret::new(Url::parse(WEBHOOK_URL).unwrap()),
+            base_url: Url::parse("https://api-m.sandbox.paypal.com/v1/notifications/webhooks")
+                .unwrap(),
+        });
+        data.connector_auth_type = ConnectorAuthType::BodyKey {
+            api_key: Secret::new(
+                "EGnHDxD_qRPdaLdZz8iCr8N7_MzF-YHPTkjs6NKYQvQSBngp4PTTVWkPZRbL".into(),
+            ),
+            key1: Secret::new(
+                "AYSq3RDGsmBLJE-otTkBtM-jBRd1TCQwFf9RGfwddNXWz0uFU9ztymylOhRS".into(),
+            ),
+        };
+        data.access_token = Some(AccessToken {
+            token: Secret::new(ACCESS_TOKEN.to_string()),
+            expires: 32400,
+        });
+        data
+    }
+
+    fn response(body: &str, status_code: u16) -> Response {
+        Response {
+            headers: None,
+            response: bytes::Bytes::from(body.to_owned()),
+            status_code,
+        }
+    }
+
+    #[test]
+    fn the_webhook_is_created_at_paypals_webhooks_api() {
+        assert_eq!(
+            Paypal::new()
+                .get_webhook_registration_plan(&Scope::NotSpecific, &connectors())
+                .unwrap(),
+            vec![(
+                ScopeIdentifier::NotSpecific,
+                "https://api-m.sandbox.paypal.com/v1/notifications/webhooks".to_string()
+            )]
+        );
+        assert!(Paypal::new()
+            .get_webhook_registration_plan(
+                &Scope::PaymentMethodTypes(vec![common_enums::PaymentMethodType::Paypal]),
+                &connectors()
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn partner_credentials_are_refused_before_any_webhook_is_created() {
+        let mut data = register_data();
+        data.connector_auth_type = ConnectorAuthType::SignatureKey {
+            api_key: Secret::new("partner-secret".into()),
+            key1: Secret::new("partner-client".into()),
+            api_secret: Secret::new("MERCHANTPAYERID".into()),
+        };
+        let error =
+            ConnectorWebhookRegisterType::get_request_body(Paypal::new(), &data, &connectors())
+                .unwrap_err();
+        assert!(matches!(
+            error.current_context(),
+            errors::ConnectorError::NotSupported { .. }
+        ));
+        assert!(
+            ConnectorWebhookRegisterType::build_request(Paypal::new(), &data, &connectors())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_request_subscribes_exactly_the_four_dispute_events() {
+        let data = register_data();
+        let request =
+            ConnectorWebhookRegisterType::build_request(Paypal::new(), &data, &connectors())
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            request.url,
+            "https://api-m.sandbox.paypal.com/v1/notifications/webhooks"
+        );
+        assert_eq!(request.method, Method::Post);
+
+        let body =
+            ConnectorWebhookRegisterType::get_request_body(Paypal::new(), &data, &connectors())
+                .unwrap()
+                .get_inner_value()
+                .expose();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            json!({
+                "url": WEBHOOK_URL,
+                "event_types": [
+                    {"name": "CUSTOMER.DISPUTE.CREATED"},
+                    {"name": "CUSTOMER.DISPUTE.UPDATED"},
+                    {"name": "CUSTOMER.DISPUTE.RESOLVED"},
+                    {"name": "RISK.DISPUTE.CREATED"}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn the_request_uses_the_access_token_and_no_shared_request_id() {
+        let headers: Vec<(String, String)> = ConnectorWebhookRegisterType::get_headers(
+            Paypal::new(),
+            &register_data(),
+            &connectors(),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|(name, value)| (name, value.into_inner()))
+        .collect();
+        assert!(headers.contains(&("Content-Type".to_string(), "application/json".to_string())));
+        assert!(headers.contains(&(
+            "Authorization".to_string(),
+            format!("Bearer {ACCESS_TOKEN}")
+        )));
+        assert!(!headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("PayPal-Request-Id")));
+
+        let mut without_token = register_data();
+        without_token.access_token = None;
+        assert!(ConnectorWebhookRegisterType::get_headers(
+            Paypal::new(),
+            &without_token,
+            &connectors()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_created_webhook_keeps_its_id_as_the_verification_secret() {
+        // `POST /v1/notifications/webhooks` response, shaped as in PayPal's Webhooks API reference.
+        let body = json!({
+            "id": WEBHOOK_ID,
+            "url": WEBHOOK_URL,
+            "event_types": [
+                {"name": "CUSTOMER.DISPUTE.CREATED", "description": "A customer dispute is created."},
+                {"name": "CUSTOMER.DISPUTE.UPDATED", "description": "A customer dispute is updated."},
+                {"name": "CUSTOMER.DISPUTE.RESOLVED", "description": "A customer dispute is resolved."},
+                {"name": "RISK.DISPUTE.CREATED", "description": "A risk dispute is created."}
+            ],
+            "links": [
+                {"href": format!("https://api-m.sandbox.paypal.com/v1/notifications/webhooks/{WEBHOOK_ID}"), "rel": "self", "method": "GET"},
+                {"href": format!("https://api-m.sandbox.paypal.com/v1/notifications/webhooks/{WEBHOOK_ID}"), "rel": "update", "method": "PATCH"},
+                {"href": format!("https://api-m.sandbox.paypal.com/v1/notifications/webhooks/{WEBHOOK_ID}"), "rel": "delete", "method": "DELETE"}
+            ]
+        })
+        .to_string();
+        let data = ConnectorWebhookRegisterType::handle_response(
+            Paypal::new(),
+            &register_data(),
+            None,
+            response(&body, 201),
+        )
+        .unwrap();
+        let registered = data.response.clone().unwrap();
+        assert_eq!(
+            registered.status,
+            common_enums::WebhookRegistrationStatus::Success
+        );
+        assert_eq!(registered.connector_webhook_id.as_deref(), Some(WEBHOOK_ID));
+
+        let outcome = WebhookRegistrationOutcome::from_connector_response(
+            ScopeIdentifier::NotSpecific,
+            data.response,
+        );
+        assert_eq!(outcome.webhook_secret.unwrap().expose(), WEBHOOK_ID);
+        assert_eq!(
+            outcome.result.connector_webhook_id.as_deref(),
+            Some(WEBHOOK_ID)
+        );
+        assert!(outcome.result.error.is_none());
+        assert!(outcome.metadata.is_none());
+    }
+
+    #[test]
+    fn an_existing_webhook_url_fails_the_registration_with_paypals_code_and_message() {
+        let body = r#"{"name":"WEBHOOK_URL_ALREADY_EXISTS","message":"Webhook URL already exists","debug_id":"f3c2b1a0e9d87","links":[{"href":"https://developer.paypal.com/docs/api/webhooks/v1/#error-WEBHOOK_URL_ALREADY_EXISTS","rel":"information_link"}]}"#;
+        let error = ConnectorWebhookRegisterType::get_error_response(
+            Paypal::new(),
+            response(body, 400),
+            None,
+        )
+        .unwrap();
+        assert_eq!(error.code, "WEBHOOK_URL_ALREADY_EXISTS");
+        assert_eq!(error.message, "Webhook URL already exists");
+        assert_eq!(error.status_code, 400);
+
+        let outcome = WebhookRegistrationOutcome::from_connector_response(
+            ScopeIdentifier::NotSpecific,
+            Err(error),
+        );
+        assert_eq!(
+            outcome.result.status,
+            common_enums::WebhookRegistrationStatus::Failure
+        );
+        let failure = outcome.result.error.unwrap();
+        assert_eq!(failure.code, "WEBHOOK_URL_ALREADY_EXISTS");
+        assert_eq!(failure.message, "Webhook URL already exists");
+        assert!(outcome.webhook_secret.is_none());
+    }
+
+    #[test]
+    fn a_webhook_limit_error_keeps_its_code() {
+        let body = r#"{"name":"WEBHOOK_NUMBER_LIMIT_EXCEEDED","message":"Maximum number of webhooks exceeded","debug_id":"a1b2c3d4e5f60"}"#;
+        let error = ConnectorWebhookRegisterType::get_error_response(
+            Paypal::new(),
+            response(body, 400),
+            None,
+        )
+        .unwrap();
+        assert_eq!(error.code, "WEBHOOK_NUMBER_LIMIT_EXCEEDED");
+        assert_eq!(error.message, "Maximum number of webhooks exceeded");
+    }
+
+    #[test]
+    fn authentication_and_permission_errors_keep_paypals_code() {
+        for (status, body, code) in [
+            (
+                401u16,
+                r#"{"name":"AUTHENTICATION_FAILURE","message":"Authentication failed due to invalid authentication credentials or a missing Authorization header.","links":[{"href":"https://developer.paypal.com/docs/api/overview/#error","rel":"information_link"}]}"#,
+                "AUTHENTICATION_FAILURE",
+            ),
+            (
+                403,
+                r#"{"name":"NOT_AUTHORIZED","message":"Authorization failed due to insufficient permissions.","debug_id":"f0e5b1c1d2a3","details":[{"issue":"PERMISSION_DENIED","description":"You do not have permission to access or perform operations on this resource."}]}"#,
+                "NOT_AUTHORIZED",
+            ),
+        ] {
+            let error = ConnectorWebhookRegisterType::get_error_response(
+                Paypal::new(),
+                response(body, status),
+                None,
+            )
+            .unwrap();
+            assert_eq!(error.code, code);
+            assert_eq!(error.status_code, status);
+        }
     }
 }

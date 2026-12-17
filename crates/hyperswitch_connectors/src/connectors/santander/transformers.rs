@@ -3372,6 +3372,7 @@ impl
                 error_code: None,
                 error_message: None,
                 metadata: None,
+                webhook_secret: None,
             }),
             ..item.data
         })
@@ -3419,6 +3420,7 @@ impl
                 error_code: None,
                 error_message: None,
                 metadata,
+                webhook_secret: None,
             }),
             ..item.data
         })
@@ -3455,6 +3457,7 @@ impl
                 error_code: None,
                 error_message: None,
                 metadata: None,
+                webhook_secret: None,
             }),
             ..item.data
         })
