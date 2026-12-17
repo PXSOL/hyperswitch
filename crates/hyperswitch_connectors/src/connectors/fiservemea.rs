@@ -853,6 +853,20 @@ impl ConnectorIntegration<CompleteAuthorize, CompleteAuthorizeData, PaymentsResp
             http_code: res.status_code,
         })?;
         utils::keep_stored_metadata(&mut router_data, data.request.connector_meta.as_ref());
+        // El salto del iframe oculto es la notificación del ACS: no continúa la autenticación,
+        // pero deja la marca en el intento para que el retorno por la `termURL` informe
+        // `RECEIVED` en el PATCH de continuación.
+        if is_three_ds_method_notification(data) {
+            if let Ok(PaymentsResponseData::TransactionResponse {
+                connector_metadata, ..
+            }) = router_data.response.as_mut()
+            {
+                *connector_metadata = fiservemea::with_three_ds_method_notified(
+                    data.request.connector_meta.as_ref(),
+                    connector_metadata.take(),
+                );
+            }
+        }
         Ok(router_data)
     }
 

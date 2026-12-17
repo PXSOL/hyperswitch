@@ -610,6 +610,56 @@ pub(super) fn is_acs_method_notification(
     false
 }
 
+/// Clave del `connector_metadata` del intento con la que el salto del iframe oculto deja
+/// constancia de que el ACS publicó su notificación en la `methodNotificationURL`.
+///
+/// Hace falta porque el dato y la continuación viven en dos requests distintos: la notificación
+/// llega dentro del iframe oculto (que no puede mandar el PATCH, ver
+/// `is_acs_method_notification`) y el PATCH sale después desde el retorno por la `termURL`, que
+/// no trae `threeDSMethodData`. Sin guardarlo, la continuación informaba siempre
+/// `EXPECTED_BUT_NOT_RECEIVED` y el emisor perdía la señal del fingerprint del dispositivo.
+const THREE_DS_METHOD_NOTIFIED_KEY: &str = "fiservemea_3ds_method_notified";
+
+/// Devuelve el `connector_metadata` que tiene que quedar en el intento después del salto del
+/// iframe oculto: el que ya venía (`current`, o el guardado si la respuesta no trajo ninguno)
+/// con la marca de que el ACS notificó el 3DSMethod.
+///
+/// Un `connector_metadata` que no es un objeto JSON no se toca, para no pisar datos que no son
+/// de este conector.
+pub(super) fn with_three_ds_method_notified(
+    stored: Option<&serde_json::Value>,
+    current: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let base = current.or_else(|| stored.cloned());
+    match base {
+        None | Some(serde_json::Value::Null) => {
+            let mut object = serde_json::Map::new();
+            object.insert(
+                THREE_DS_METHOD_NOTIFIED_KEY.to_string(),
+                serde_json::Value::Bool(true),
+            );
+            Some(serde_json::Value::Object(object))
+        }
+        Some(serde_json::Value::Object(mut object)) => {
+            object.insert(
+                THREE_DS_METHOD_NOTIFIED_KEY.to_string(),
+                serde_json::Value::Bool(true),
+            );
+            Some(serde_json::Value::Object(object))
+        }
+        other => other,
+    }
+}
+
+/// `true` cuando el salto del iframe oculto ya registró la notificación del 3DSMethod en el
+/// `connector_metadata` del intento (ver `with_three_ds_method_notified`).
+fn three_ds_method_notified(stored: Option<&serde_json::Value>) -> bool {
+    stored
+        .and_then(|metadata| metadata.get(THREE_DS_METHOD_NOTIFIED_KEY))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// Espera mínima antes de continuar la autenticación tras mostrar el `methodForm`. La guía es
 /// explícita: hay que esperar un mínimo de 10 segundos a que el ACS complete su POST y recién
 /// entonces determinar el estado de notificación del método.
@@ -1474,9 +1524,13 @@ fn has_three_ds_method_data(redirect_response: &CompleteAuthorizeRedirectRespons
 ///   send `methodNotificationStatus`. It is `RECEIVED` when the ACS POSTed `threeDSMethodData`
 ///   to the `methodNotificationURL`, and `EXPECTED_BUT_NOT_RECEIVED` when it did not (some
 ///   issuers don't support browser data collection — vendor doc §10.1.1 line ~580 / §10.1.3).
+///   The ACS notification lands in the hidden iframe, a different request from the `termURL`
+///   return that sends this PATCH, so it is also read from the attempt's stored
+///   `connector_metadata` (`stored_metadata`), where the iframe hop records it.
 fn build_continuation_request(
     redirect_response: &CompleteAuthorizeRedirectResponse,
     store_id: Secret<String>,
+    stored_metadata: Option<&serde_json::Value>,
 ) -> FiservemeaCompleteAuthorizeRequest {
     match extract_acs_cres(redirect_response) {
         Some(c_res) => FiservemeaCompleteAuthorizeRequest {
@@ -1486,7 +1540,9 @@ fn build_continuation_request(
             acs_response: Some(FiservemeaAcsResponse { c_res }),
         },
         None => {
-            let method_notification_status = if has_three_ds_method_data(redirect_response) {
+            let method_notification_status = if has_three_ds_method_data(redirect_response)
+                || three_ds_method_notified(stored_metadata)
+            {
                 "RECEIVED"
             } else {
                 "EXPECTED_BUT_NOT_RECEIVED"
@@ -1511,7 +1567,11 @@ impl TryFrom<&PaymentsCompleteAuthorizeRouterData> for FiservemeaCompleteAuthori
             },
         )?;
 
-        Ok(build_continuation_request(redirect_response, auth.store_id))
+        Ok(build_continuation_request(
+            redirect_response,
+            auth.store_id,
+            item.request.connector_meta.as_ref(),
+        ))
     }
 }
 
@@ -3739,7 +3799,8 @@ mod tests {
                 "threeDSMethodData": "eyJ0aHJlZURTU2VydmVyVHJhbnNJRCI6IjNhYzcifQ==",
             }))),
         };
-        let request = build_continuation_request(&redirect, Secret::new("teststore".to_string()));
+        let request =
+            build_continuation_request(&redirect, Secret::new("teststore".to_string()), None);
         assert_eq!(
             request.method_notification_status.as_deref(),
             Some("RECEIVED")
@@ -3756,7 +3817,8 @@ mod tests {
             params: Some(Secret::new("foo=bar".to_string())),
             payload: None,
         };
-        let request = build_continuation_request(&redirect, Secret::new("teststore".to_string()));
+        let request =
+            build_continuation_request(&redirect, Secret::new("teststore".to_string()), None);
         assert_eq!(
             request.method_notification_status.as_deref(),
             Some("EXPECTED_BUT_NOT_RECEIVED")
@@ -3771,7 +3833,8 @@ mod tests {
             params: Some(Secret::new("threeDSMethodData=eyJ0aHJlZSJ9".to_string())),
             payload: None,
         };
-        let request = build_continuation_request(&redirect, Secret::new("teststore".to_string()));
+        let request =
+            build_continuation_request(&redirect, Secret::new("teststore".to_string()), None);
         assert_eq!(
             request.method_notification_status.as_deref(),
             Some("RECEIVED")
@@ -3786,7 +3849,8 @@ mod tests {
             params: None,
             payload: Some(Secret::new(serde_json::json!({ "cRes": "cres_blob" }))),
         };
-        let request = build_continuation_request(&redirect, Secret::new("teststore".to_string()));
+        let request =
+            build_continuation_request(&redirect, Secret::new("teststore".to_string()), None);
         assert_eq!(
             request.acs_response.as_ref().map(|acs| acs.c_res.clone()),
             Some("cres_blob".to_string())
@@ -4059,8 +4123,11 @@ mod tests {
             payload: None,
         };
         assert!(!is_acs_method_notification(&browser_return));
-        let request =
-            build_continuation_request(&browser_return, Secret::new(CERT_STORE_AR.to_string()));
+        let request = build_continuation_request(
+            &browser_return,
+            Secret::new(CERT_STORE_AR.to_string()),
+            None,
+        );
         assert!(request.method_notification_status.is_some());
         assert!(request.acs_response.is_none());
     }
@@ -4077,8 +4144,11 @@ mod tests {
             )),
         };
         assert!(!is_acs_method_notification(&browser_return));
-        let request =
-            build_continuation_request(&browser_return, Secret::new(CERT_STORE_AR.to_string()));
+        let request = build_continuation_request(
+            &browser_return,
+            Secret::new(CERT_STORE_AR.to_string()),
+            None,
+        );
         assert_eq!(
             request.acs_response.as_ref().map(|acs| acs.c_res.as_str()),
             Some(CERT_CRES_RESPONSE_1)
@@ -4120,6 +4190,7 @@ mod tests {
         serde_json::to_value(build_continuation_request(
             redirect,
             Secret::new(CERT_STORE_AR.to_string()),
+            None,
         ))
         .unwrap()
     }
@@ -4192,22 +4263,18 @@ mod tests {
         );
     }
 
-    /// GAP CONOCIDO, no un comportamiento deseado.
+    /// `RECEIVED` llega a la continuación a través del `connector_metadata` del intento.
     ///
-    /// `RECEIVED` es inalcanzable en el flujo real. `has_three_ds_method_data` mira el retorno
-    /// del navegador por la `termURL`, pero el `threeDSMethodData` nunca llega ahí: el ACS lo
-    /// publica en la `methodNotificationURL` —está escrito dentro del propio blob, campo
-    /// `threeDSMethodNotificationURL` (ver `CERT_THREE_DS_METHOD_DATA`)— y esa llamada el
-    /// conector la degrada a un PSync y la descarta. El retorno que sí manda el PATCH lo produce
-    /// `build_three_ds_method_wrapper` con un `window.location.replace(termURL)` pelado, sin
-    /// reenviar nada.
-    ///
-    /// Consecuencia: el conector le declara al emisor que el fingerprint del dispositivo falló
-    /// incluso cuando salió bien. En cert no cambia el resultado (los dos valores cierran en
-    /// APPROVED con `responseCode3dSecure: 1`), pero es un dato falso que en producción empuja al
-    /// emisor a pedir desafío donde correspondía frictionless.
+    /// El `threeDSMethodData` nunca llega al retorno por la `termURL`: el ACS lo publica en la
+    /// `methodNotificationURL` —está escrito dentro del propio blob, campo
+    /// `threeDSMethodNotificationURL` (ver `CERT_THREE_DS_METHOD_DATA`)— y el retorno que manda
+    /// el PATCH lo produce `build_three_ds_method_wrapper` con un `window.location.replace(termURL)`
+    /// pelado. Antes eso dejaba `RECEIVED` inalcanzable: el conector le declaraba al emisor que el
+    /// fingerprint del dispositivo había fallado incluso cuando salió bien, lo que lo empuja a
+    /// pedir desafío donde correspondía frictionless. Ahora el salto del iframe oculto deja la
+    /// marca en el intento y el retorno la lee.
     #[test]
-    fn the_received_status_is_unreachable_in_the_real_flow() {
+    fn the_received_status_reaches_the_term_return_through_the_attempt_metadata() {
         // 1. El wrapper navega a la termURL pelada: el destino no lleva ningún dato del método.
         //    (El `threeDSMethodData` sí aparece dentro del `srcdoc`, que es el methodForm del
         //    gateway hospedado en el iframe; lo que importa es que NO viaja en la navegación.)
@@ -4221,26 +4288,28 @@ mod tests {
             wrapper.contains(&format!("var target = \"{term_url}\"")),
             "el wrapper no navega a la termURL pelada: {wrapper}"
         );
-        assert!(
-            !term_url.contains("threeDSMethodData"),
-            "el destino de la navegación lleva threeDSMethodData; el gap ya no existiría"
-        );
+        assert!(!term_url.contains("threeDSMethodData"));
 
-        // 2. El retorno que llega, entonces, es sólo el marcador `term`.
+        // 2. Sin notificación del ACS, el retorno sigue informando EXPECTED_BUT_NOT_RECEIVED.
         let retorno_real = CompleteAuthorizeRedirectResponse {
             params: Some(Secret::new("fiservemea3ds=term".to_string())),
             payload: None,
         };
         assert!(!has_three_ds_method_data(&retorno_real));
+        let guardado_antes = serde_json::json!({ "approval_code": "Y:000000:4514:PPX" });
         assert_eq!(
-            build_continuation_request(&retorno_real, Secret::new(CERT_STORE_AR.to_string()))
-                .method_notification_status
-                .as_deref(),
-            Some("EXPECTED_BUT_NOT_RECEIVED"),
-            "si esto pasa a RECEIVED, el gap se cerró y hay que actualizar este test"
+            build_continuation_request(
+                &retorno_real,
+                Secret::new(CERT_STORE_AR.to_string()),
+                Some(&guardado_antes),
+            )
+            .method_notification_status
+            .as_deref(),
+            Some("EXPECTED_BUT_NOT_RECEIVED")
         );
 
-        // 3. Y el callback que sí trae el dato es el del método, que no continúa nada.
+        // 3. La notificación del ACS llega por el callback del método, que no continúa nada pero
+        //    deja la marca en el intento sin perder lo que ya estaba guardado.
         let notificacion = CompleteAuthorizeRedirectResponse {
             params: Some(Secret::new("fiservemea3ds=method".to_string())),
             payload: Some(Secret::new(serde_json::json!({
@@ -4249,6 +4318,85 @@ mod tests {
         };
         assert!(has_three_ds_method_data(&notificacion));
         assert!(is_acs_method_notification(&notificacion));
+        let guardado_despues = with_three_ds_method_notified(Some(&guardado_antes), None).unwrap();
+        assert_eq!(
+            guardado_despues,
+            serde_json::json!({
+                "approval_code": "Y:000000:4514:PPX",
+                "fiservemea_3ds_method_notified": true,
+            })
+        );
+
+        // 4. El retorno por la termURL lee la marca y manda RECEIVED, con el mismo body que cert
+        //    aceptó en el paso del método.
+        assert_eq!(
+            serde_json::to_value(build_continuation_request(
+                &retorno_real,
+                Secret::new(CERT_STORE_AR.to_string()),
+                Some(&guardado_despues),
+            ))
+            .unwrap(),
+            serde_json::json!({
+                "authenticationType": "Secure3D21AuthenticationUpdateRequest",
+                "storeId": CERT_STORE_AR,
+                "methodNotificationStatus": "RECEIVED",
+            })
+        );
+    }
+
+    #[test]
+    fn the_method_notification_mark_keeps_the_response_metadata() {
+        // La respuesta del salto trajo su propio metadata: se conserva y se le suma la marca.
+        assert_eq!(
+            with_three_ds_method_notified(
+                Some(&serde_json::json!({ "viejo": 1 })),
+                Some(serde_json::json!({ "viejo": 1, "nuevo": 2 })),
+            ),
+            Some(serde_json::json!({
+                "viejo": 1,
+                "nuevo": 2,
+                "fiservemea_3ds_method_notified": true,
+            }))
+        );
+        // Sin nada guardado ni en la respuesta, queda solo la marca.
+        assert_eq!(
+            with_three_ds_method_notified(None, None),
+            Some(serde_json::json!({ "fiservemea_3ds_method_notified": true }))
+        );
+        assert_eq!(
+            with_three_ds_method_notified(Some(&serde_json::Value::Null), None),
+            Some(serde_json::json!({ "fiservemea_3ds_method_notified": true }))
+        );
+        // Un metadata que no es objeto no se pisa.
+        assert_eq!(
+            with_three_ds_method_notified(Some(&serde_json::json!("ajeno")), None),
+            Some(serde_json::json!("ajeno"))
+        );
+    }
+
+    #[test]
+    fn a_false_or_foreign_mark_does_not_report_received() {
+        let retorno = CompleteAuthorizeRedirectResponse {
+            params: Some(Secret::new("fiservemea3ds=term".to_string())),
+            payload: None,
+        };
+        for guardado in [
+            serde_json::json!({ "fiservemea_3ds_method_notified": false }),
+            serde_json::json!({ "fiservemea_3ds_method_notified": "true" }),
+            serde_json::json!("ajeno"),
+        ] {
+            assert_eq!(
+                build_continuation_request(
+                    &retorno,
+                    Secret::new(CERT_STORE_AR.to_string()),
+                    Some(&guardado),
+                )
+                .method_notification_status
+                .as_deref(),
+                Some("EXPECTED_BUT_NOT_RECEIVED"),
+                "{guardado}"
+            );
+        }
     }
 
     // ---- Item 3: secure3dResponse.responseCode3dSecure is parsed, not dropped ----
