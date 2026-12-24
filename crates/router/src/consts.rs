@@ -148,8 +148,9 @@ pub const DEFAULT_POLL_FREQUENCY: i8 = 5;
 pub(crate) const REDUCE_ACCESS_TOKEN_EXPIRY_TIME: u8 = 15;
 pub const CONNECTOR_CREDS_TOKEN_TTL: i64 = 900;
 
-//max_amount allowed is 999999999 in minor units
-pub const MAX_ALLOWED_AMOUNT: i64 = 999999999;
+// Maximum amount allowed per payment, in minor units. It applies to every currency, so it has to
+// leave room for low-value ones: 9,999,999.99 COP does not cover a one-week hotel stay.
+pub const MAX_ALLOWED_AMOUNT: i64 = 99_999_999_999;
 
 //payment attempt default unified error code and unified error message
 pub const DEFAULT_UNIFIED_ERROR_CODE: &str = "UE_9000";
