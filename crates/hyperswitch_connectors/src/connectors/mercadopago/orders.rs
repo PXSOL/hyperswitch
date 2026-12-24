@@ -248,9 +248,15 @@ fn point_terminal_id(
         })
 }
 
-/// Mercado Pago Orders takes amounts as decimal strings.
-fn format_amount(amount: FloatMajorUnit) -> String {
-    format!("{:.2}", amount.get_amount_as_f64())
+/// Mercado Pago Orders takes amounts as decimal strings: two decimals, and none in the currencies
+/// that have no minor unit (it rejects a Chilean order for "15000.00").
+fn format_amount(amount: FloatMajorUnit, currency: enums::Currency) -> String {
+    let decimals = if currency.is_zero_decimal_currency() {
+        0
+    } else {
+        2
+    };
+    format!("{:.decimals$}", amount.get_amount_as_f64())
 }
 
 /// Longest `description` and item `title` Mercado Pago accepts.
@@ -374,7 +380,7 @@ impl MercadopagoQrOrderRequest {
         qr_mode: Option<&str>,
     ) -> Result<Self, error_stack::Report<errors::ConnectorError>> {
         let mode = resolve_qr_mode(qr_mode)?;
-        let total_amount = format_amount(amount);
+        let total_amount = format_amount(amount, currency);
         let description = description
             .filter(|text| !text.is_empty())
             .map(|text| truncate_chars(&text));
@@ -492,6 +498,7 @@ pub struct MercadopagoPointConfig {
 impl MercadopagoPointOrderRequest {
     fn build(
         amount: FloatMajorUnit,
+        currency: enums::Currency,
         description: Option<String>,
         external_reference: String,
         application_fee: Option<f64>,
@@ -524,7 +531,7 @@ impl MercadopagoPointOrderRequest {
             },
             transactions: MercadopagoOrderPaymentsRequest {
                 payments: vec![MercadopagoOrderPaymentRequest {
-                    amount: format_amount(amount),
+                    amount: format_amount(amount, currency),
                 }],
             },
         })
@@ -568,6 +575,7 @@ impl TryFrom<&MercadopagoRouterData<&PaymentsAuthorizeRouterData>>
 
         Self::build(
             item.amount,
+            router_data.request.currency,
             router_data.description.clone(),
             router_data.connector_request_reference_id.clone(),
             application_fee,
@@ -971,7 +979,10 @@ fn order_mismatch_failure(
     requested_amount: FloatMajorUnit,
 ) -> Option<ErrorResponse> {
     order
-        .charge_mismatch(requested_currency, &format_amount(requested_amount))
+        .charge_mismatch(
+            requested_currency,
+            &format_amount(requested_amount, requested_currency),
+        )
         .map(|mismatch| order_failure(order, http_code, ORDER_MISMATCH_CODE.to_string(), mismatch))
 }
 
@@ -1043,9 +1054,10 @@ pub(crate) fn authorize_point_order_response<F, T>(
         order_type: Some(ORDER_TYPE_POINT.to_string()),
         ..item.response
     };
-    if let Some(mismatch) =
-        order.charge_mismatch(requested_currency, &format_amount(requested_amount))
-    {
+    if let Some(mismatch) = order.charge_mismatch(
+        requested_currency,
+        &format_amount(requested_amount, requested_currency),
+    ) {
         let status = enums::AttemptStatus::AuthenticationPending;
         return RouterData {
             status,
@@ -1127,7 +1139,7 @@ impl<F> TryFrom<&MercadopagoRouterData<&RefundsRouterData<F>>> for MercadopagoOr
         Ok(Self {
             transactions: vec![MercadopagoOrderRefundTransaction {
                 id: payment_id,
-                amount: format_amount(item.amount),
+                amount: format_amount(item.amount, item.router_data.request.currency),
             }],
         })
     }
@@ -1156,7 +1168,7 @@ impl
         )?;
         let refund = item
             .response
-            .refund_for_amount(&format_amount(requested))
+            .refund_for_amount(&format_amount(requested, item.data.request.currency))
             .ok_or(errors::ConnectorError::ResponseHandlingFailed)?;
         Ok(Self {
             response: Ok(RefundsResponseData {
@@ -1578,12 +1590,84 @@ mod tests {
     }
 
     #[test]
+    fn amounts_carry_decimals_only_in_currencies_that_have_them() {
+        let text = |minor: i64, currency: enums::Currency| {
+            format_amount(
+                FloatMajorUnitForConnector
+                    .convert(MinorUnit::new(minor), currency)
+                    .expect("amount converts"),
+                currency,
+            )
+        };
+        assert_eq!(text(15_000, enums::Currency::CLP), "15000");
+        assert_eq!(text(15_000, enums::Currency::ARS), "150.00");
+        assert_eq!(text(15_050, enums::Currency::BRL), "150.50");
+        assert_eq!(text(15_005, enums::Currency::MXN), "150.05");
+        assert_eq!(text(15_000, enums::Currency::UYU), "150.00");
+    }
+
+    /// Mercado Pago Chile refuses an amount with decimals, even `.00`, in every request.
+    #[test]
+    fn a_chilean_order_is_charged_without_decimals() {
+        let total = FloatMajorUnitForConnector
+            .convert(MinorUnit::new(15_000), enums::Currency::CLP)
+            .expect("amount converts");
+
+        let qr = serde_json::to_value(
+            MercadopagoQrOrderRequest::build(
+                total,
+                enums::Currency::CLP,
+                Some("Reserva 42".to_string()),
+                "pay_ref_1".to_string(),
+                None,
+                "PXSOLPOS1".to_string(),
+                None,
+            )
+            .expect("the QR order builds"),
+        )
+        .expect("serializes");
+        assert_eq!(qr["total_amount"], "15000");
+        assert_eq!(qr["items"][0]["unit_price"], "15000");
+        assert_eq!(qr["transactions"]["payments"][0]["amount"], "15000");
+
+        let point = serde_json::to_value(
+            MercadopagoPointOrderRequest::build(
+                total,
+                enums::Currency::CLP,
+                None,
+                "pay_ref_1".to_string(),
+                None,
+                POINT_TERMINAL_ID.to_string(),
+            )
+            .expect("the Point order builds"),
+        )
+        .expect("serializes");
+        assert_eq!(point["transactions"]["payments"][0]["amount"], "15000");
+    }
+
+    /// The answer may bring the same amount with or without decimals.
+    #[test]
+    fn a_chilean_order_echoed_with_decimals_is_the_same_charge() {
+        let echoed: MercadopagoOrderResponse = serde_json::from_value(serde_json::json!({
+            "id": "ORD01M765NPM84NTSPDZZ2GXEEH4R",
+            "status": "created",
+            "currency": "CLP",
+            "total_amount": "15000.00"
+        }))
+        .expect("the order parses");
+        assert_eq!(echoed.charge_mismatch(enums::Currency::CLP, "15000"), None);
+        assert!(echoed
+            .charge_mismatch(enums::Currency::CLP, "1500")
+            .is_some());
+    }
+
+    #[test]
     fn refund_body_is_explicit_with_the_stored_payment_id() {
         let stored = serde_json::json!({ MP_PAYMENT_ID_KEY: "PAY00000000000000000000000001" });
         let body = serde_json::to_value(MercadopagoOrderRefundRequest {
             transactions: vec![MercadopagoOrderRefundTransaction {
                 id: stored_mp_payment_id(Some(&stored)).unwrap(),
-                amount: format_amount(amount(3_000)),
+                amount: format_amount(amount(3_000), enums::Currency::ARS),
             }],
         })
         .unwrap();
@@ -1695,6 +1779,7 @@ mod tests {
     ) -> Result<serde_json::Value, error_stack::Report<errors::ConnectorError>> {
         MercadopagoPointOrderRequest::build(
             amount(1_500),
+            enums::Currency::ARS,
             description.map(str::to_string),
             "pay_ref_1".to_string(),
             fee,
