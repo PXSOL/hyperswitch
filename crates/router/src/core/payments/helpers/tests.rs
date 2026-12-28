@@ -3,3 +3,4 @@ mod client_secret;
 mod client_secret_session;
 mod connector_response_card_merge;
 mod generate_mandate;
+mod validate_max_amount;
