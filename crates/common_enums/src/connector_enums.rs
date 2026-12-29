@@ -156,6 +156,7 @@ pub enum Connector {
     Moneris,
     Multisafepay,
     Netcetera,
+    Nave,
     Nexinets,
     Nexixpay,
     Nmi,
@@ -344,6 +345,7 @@ impl Connector {
                 | (Self::Volt, _)
                 | (Self::Itaubank, _)
                 | (Self::Izipay, PaymentMethod::Wallet)
+                | (Self::Nave, PaymentMethod::Card | PaymentMethod::Wallet)
                 | (Self::Facilitapay, _)
                 | (Self::Dwolla, _)
                 | (Self::Santander, _)
@@ -449,6 +451,7 @@ impl Connector {
             | Self::Mollie
             | Self::Moneris
             | Self::Multisafepay
+            | Self::Nave
             | Self::Nexinets
             | Self::Nexixpay
             | Self::Nomupay
@@ -591,6 +594,8 @@ impl Connector {
     /// amount), which a forced sync of a settled attempt turns into one balance refund.
     /// Webpay's status shows a reversal (one balance refund) or the balance left after
     /// nullifications made on Transbank's portal (a cumulative refunded total).
+    /// Nave lists the refunds of a payment among its transactions, and shows a chargeback as
+    /// the status of the payment.
     pub fn syncs_refunds_and_disputes_on_payment_sync(self) -> bool {
         matches!(
             self,
@@ -601,6 +606,7 @@ impl Connector {
                 | Self::Paypal
                 | Self::Payway
                 | Self::Webpay
+                | Self::Nave
         )
     }
 
@@ -612,8 +618,10 @@ impl Connector {
     /// Izipay's session tokens are generated per operation kind (a refund needs a
     /// `REFUND` token, every other call an `ECOMMERCE` one), so a cached token can
     /// belong to the wrong kind of operation of the same account.
+    /// Nave invalidates a token when it issues the next one, so a cached token can stop working
+    /// before its expiry; it asks integrations to request one per use.
     pub fn issues_single_use_access_tokens(self) -> bool {
-        matches!(self, Self::Wompi | Self::Izipay)
+        matches!(self, Self::Wompi | Self::Izipay | Self::Nave)
     }
 
     /// Validates if dummy connector can be created
@@ -668,9 +676,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_wompi_and_izipay_issue_single_use_access_tokens() {
+    fn only_wompi_izipay_and_nave_issue_single_use_access_tokens() {
         assert!(Connector::Wompi.issues_single_use_access_tokens());
         assert!(Connector::Izipay.issues_single_use_access_tokens());
+        assert!(Connector::Nave.issues_single_use_access_tokens());
         // Connectors whose access tokens are reusable bearer tokens keep the cache.
         assert!(!Connector::Paypal.issues_single_use_access_tokens());
         assert!(!Connector::Mercadopago.issues_single_use_access_tokens());
