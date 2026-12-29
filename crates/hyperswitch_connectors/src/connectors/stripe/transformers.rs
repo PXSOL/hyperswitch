@@ -1182,7 +1182,8 @@ impl TryFrom<enums::PaymentMethodType> for StripePaymentMethodType {
             | enums::PaymentMethodType::Wompi
             | enums::PaymentMethodType::StripeCheckout
             | enums::PaymentMethodType::Ted
-            | enums::PaymentMethodType::Izipay => Err(ConnectorError::NotImplemented(
+            | enums::PaymentMethodType::Izipay
+            | enums::PaymentMethodType::Nave => Err(ConnectorError::NotImplemented(
                 get_unimplemented_payment_method_error_message("stripe"),
             )
             .into()),
@@ -1547,6 +1548,9 @@ fn get_stripe_payment_method_type_from_wallet_data(
         | WalletData::IzipayCheckout {}
         | WalletData::MercadoPagoCheckoutPro {}
         | WalletData::MercadoPagoQr {}
+        | WalletData::NaveCheckout {}
+        | WalletData::NaveQr {}
+        | WalletData::NavePoint {}
         | WalletData::MercadoPagoPoint {} => Err(ConnectorError::NotImplemented(
             get_unimplemented_payment_method_error_message("stripe"),
         )),
@@ -2101,6 +2105,9 @@ impl
             | WalletData::IzipayCheckout {}
             | WalletData::MercadoPagoCheckoutPro {}
             | WalletData::MercadoPagoQr {}
+            | WalletData::NaveCheckout {}
+            | WalletData::NaveQr {}
+            | WalletData::NavePoint {}
             | WalletData::MercadoPagoPoint {} => Err(ConnectorError::NotImplemented(
                 get_unimplemented_payment_method_error_message("stripe"),
             )

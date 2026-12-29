@@ -841,6 +841,9 @@ impl TryFrom<(&PaymentMethodData, Option<&PaymentsAuthorizeRouterData>)> for Pay
                 | WalletData::IzipayCheckout {}
                 | WalletData::MercadoPagoCheckoutPro {}
                 | WalletData::MercadoPagoQr {}
+                | WalletData::NaveCheckout {}
+                | WalletData::NaveQr {}
+                | WalletData::NavePoint {}
                 | WalletData::MercadoPagoPoint {} => Err(report!(ConnectorError::NotImplemented(
                     get_unimplemented_payment_method_error_message("nmi"),
                 ))),

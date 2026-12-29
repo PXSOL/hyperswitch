@@ -1364,6 +1364,9 @@ impl TryFrom<&PaypalRouterData<&PaymentsAuthorizeRouterData>> for PaypalPayments
                 | WalletData::IzipayCheckout {}
                 | WalletData::MercadoPagoCheckoutPro {}
                 | WalletData::MercadoPagoQr {}
+                | WalletData::NaveCheckout {}
+                | WalletData::NaveQr {}
+                | WalletData::NavePoint {}
                 | WalletData::MercadoPagoPoint {} => Err(errors::ConnectorError::NotImplemented(
                     utils::get_unimplemented_payment_method_error_message("Paypal"),
                 ))?,
@@ -1580,6 +1583,7 @@ impl TryFrom<&PaypalRouterData<&PaymentsAuthorizeRouterData>> for PaypalPayments
                     | enums::PaymentMethodType::Wompi
                     | enums::PaymentMethodType::StripeCheckout
                     | enums::PaymentMethodType::Izipay
+                    | enums::PaymentMethodType::Nave
                     | enums::PaymentMethodType::Ted => Err(errors::ConnectorError::NotImplemented(
                         utils::get_unimplemented_payment_method_error_message("paypal"),
                     )),

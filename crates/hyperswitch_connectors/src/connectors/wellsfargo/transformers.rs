@@ -247,6 +247,9 @@ impl TryFrom<&SetupMandateRouterData> for WellsfargoZeroMandateRequest {
                 | WalletData::IzipayCheckout {}
                 | WalletData::MercadoPagoCheckoutPro {}
                 | WalletData::MercadoPagoQr {}
+                | WalletData::NaveCheckout {}
+                | WalletData::NaveQr {}
+                | WalletData::NavePoint {}
                 | WalletData::MercadoPagoPoint {} => Err(errors::ConnectorError::NotImplemented(
                     utils::get_unimplemented_payment_method_error_message("Wellsfargo"),
                 ))?,
@@ -1370,6 +1373,9 @@ impl TryFrom<&WellsfargoRouterData<&PaymentsAuthorizeRouterData>> for Wellsfargo
                         | WalletData::IzipayCheckout {}
                         | WalletData::MercadoPagoCheckoutPro {}
                         | WalletData::MercadoPagoQr {}
+                        | WalletData::NaveCheckout {}
+                        | WalletData::NaveQr {}
+                        | WalletData::NavePoint {}
                         | WalletData::MercadoPagoPoint {} => {
                             Err(errors::ConnectorError::NotImplemented(
                                 utils::get_unimplemented_payment_method_error_message("Wellsfargo"),

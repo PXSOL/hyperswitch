@@ -5254,6 +5254,7 @@ impl transformers::ForeignTryFrom<common_enums::PaymentMethodType>
             common_enums::PaymentMethodType::MercadoPago
             | common_enums::PaymentMethodType::Wompi
             | common_enums::PaymentMethodType::Izipay
+            | common_enums::PaymentMethodType::Nave
             | common_enums::PaymentMethodType::StripeCheckout => Err(error_stack::report!(
                 UnifiedConnectorServiceError::NotImplemented(value.to_string())
             )),

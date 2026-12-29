@@ -425,7 +425,8 @@ impl ConnectorValidation for Adyen {
                 | PaymentMethodType::Wompi
                 | PaymentMethodType::StripeCheckout
                 | PaymentMethodType::Ted
-                | PaymentMethodType::Izipay => {
+                | PaymentMethodType::Izipay
+                | PaymentMethodType::Nave => {
                     capture_method_not_supported!(connector, capture_method, payment_method_type)
                 }
             },

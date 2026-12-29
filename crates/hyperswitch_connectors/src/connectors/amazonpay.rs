@@ -401,6 +401,9 @@ impl ConnectorIntegration<Authorize, PaymentsAuthorizeData, PaymentsResponseData
                 | WalletDataPaymentMethod::IzipayCheckout {}
                 | WalletDataPaymentMethod::MercadoPagoCheckoutPro {}
                 | WalletDataPaymentMethod::MercadoPagoQr {}
+                | WalletDataPaymentMethod::NaveCheckout {}
+                | WalletDataPaymentMethod::NaveQr {}
+                | WalletDataPaymentMethod::NavePoint {}
                 | WalletDataPaymentMethod::MercadoPagoPoint {}
                 | WalletDataPaymentMethod::Mifinity(_) => {
                     Err(errors::ConnectorError::NotImplemented(

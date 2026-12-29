@@ -105,6 +105,7 @@ pub struct Connectors {
     pub mpgs: ConnectorParams,
     pub multisafepay: ConnectorParams,
     pub netcetera: ConnectorParams,
+    pub nave: NaveParams,
     pub nexinets: ConnectorParams,
     pub nexixpay: ConnectorParams,
     pub payconex: ConnectorParams,
@@ -264,6 +265,23 @@ pub struct ConnectorParamsWithFileUploadUrl {
     pub base_url: String,
     /// base url for file upload
     pub base_url_file_upload: String,
+}
+
+/// Endpoints of Nave: the payments API and its token service are different hosts, each with its
+/// own sandbox. Every environment carries both sets; the connector picks one per request.
+#[derive(Debug, Deserialize, Clone, Default, router_derive::ConfigValidate)]
+#[serde(default)]
+pub struct NaveParams {
+    /// production payments API
+    pub base_url: String,
+    /// production token service
+    pub auth_base_url: String,
+    /// sandbox payments API
+    pub sandbox_base_url: String,
+    /// sandbox token service
+    pub sandbox_auth_base_url: String,
+    /// sandbox payments API for Nave Point (terminal) charges
+    pub sandbox_point_base_url: String,
 }
 
 /// struct ConnectorParamsWithThreeBaseUrls

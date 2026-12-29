@@ -93,6 +93,7 @@ pub enum WalletType {
     Wompi,
     StripeCheckout,
     Izipay,
+    Nave,
     WeChatPay,
     SamsungPay,
     GoPay,
