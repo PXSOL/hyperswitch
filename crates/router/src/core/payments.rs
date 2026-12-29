@@ -11597,15 +11597,17 @@ where
                         storage_enums::IntentStatus::RequiresCapture
                             | storage_enums::IntentStatus::PartiallyCapturedAndCapturable
                     )
-                    // A Stripe Checkout session stays payable on Stripe's page until it is
-                    // expired there, so cancelling it only in Hyperswitch would let the buyer
-                    // pay a cancelled payment. The connector's void expires the session (and
-                    // fails if the buyer already paid).
+                    // A Stripe Checkout session or a Nave payment request stays payable there
+                    // until it is cancelled there, so cancelling it only in Hyperswitch would
+                    // let the customer pay a cancelled payment. The connector's void expires
+                    // the session or disables the request (and fails if the customer already
+                    // paid).
                     || (matches!(
                         payment_data.get_payment_intent().status,
                         storage_enums::IntentStatus::RequiresCustomerAction
-                    ) && payment_data.get_payment_attempt().payment_method_type
-                        == Some(storage_enums::PaymentMethodType::StripeCheckout))
+                    ) && stays_payable_until_cancelled_at_connector(
+                        payment_data.get_payment_attempt().payment_method_type,
+                    ))
                     // A Mercado Pago order stays payable at Mercado Pago (by scanning the QR or
                     // on the Point terminal) until it is cancelled there, so cancelling it only
                     // in Hyperswitch would let the customer pay a cancelled payment. The
@@ -11686,6 +11688,21 @@ where
         ),
         _ => false,
     }
+}
+
+/// Whether every charge of this payment method type stays payable at the connector until it is
+/// cancelled there: a Stripe Checkout session, or a Nave payment request (checkout, QR or
+/// terminal). Shared by the cancel gate above and by the handling of a refused void in
+/// `payment_response`, so both always agree.
+#[cfg(feature = "v1")]
+pub(crate) fn stays_payable_until_cancelled_at_connector(
+    payment_method_type: Option<storage_enums::PaymentMethodType>,
+) -> bool {
+    matches!(
+        payment_method_type,
+        Some(storage_enums::PaymentMethodType::StripeCheckout)
+            | Some(storage_enums::PaymentMethodType::Nave)
+    )
 }
 
 /// Whether a payment is a Mercado Pago Orders API order (in-person QR or Point terminal) still
@@ -18783,6 +18800,35 @@ impl PaymentIntentStateMetadataExt {
             .attach_printable("Failed to update payment_intent.state metadata")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "v1"))]
+mod cancel_at_connector_tests {
+    use super::{stays_payable_until_cancelled_at_connector, storage_enums::PaymentMethodType};
+
+    #[test]
+    fn stripe_checkout_and_nave_are_cancelled_at_the_connector() {
+        assert!(stays_payable_until_cancelled_at_connector(Some(
+            PaymentMethodType::StripeCheckout
+        )));
+        assert!(stays_payable_until_cancelled_at_connector(Some(
+            PaymentMethodType::Nave
+        )));
+    }
+
+    #[test]
+    fn every_other_payment_method_type_keeps_the_local_cancel() {
+        // Mercado Pago has rules of its own, by the shape of its ids.
+        for payment_method_type in [
+            None,
+            Some(PaymentMethodType::Credit),
+            Some(PaymentMethodType::MercadoPago),
+        ] {
+            assert!(!stays_payable_until_cancelled_at_connector(
+                payment_method_type
+            ));
+        }
     }
 }
 

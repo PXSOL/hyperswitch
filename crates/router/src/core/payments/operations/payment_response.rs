@@ -4324,8 +4324,8 @@ async fn delete_cvc_after_success(
 /// sync, not this error, decides. `attempt_status` is the one the payment had when the void
 /// was sent.
 ///
-/// It applies to a Stripe Checkout session (the buyer may have just paid it), to a Mercado
-/// Pago order (QR or Point terminal) and to an unpaid Mercado Pago Checkout Pro preference:
+/// It applies to a Stripe Checkout session and to a Nave payment request (the customer may have
+/// just paid it), to a Mercado Pago order (QR or Point terminal) and to an unpaid Mercado Pago Checkout Pro preference:
 /// whatever Mercado Pago answered, an expired seller token included, the order was not
 /// cancelled (or the preference not expired) there and the customer can still pay it, so
 /// failing the payment here would lose that charge.
@@ -4340,7 +4340,7 @@ fn refused_void_keeps_waiting(
 ) -> bool {
     sub_flow == "Void"
         && attempt_status == enums::AttemptStatus::AuthenticationPending
-        && (payment_method_type == Some(enums::PaymentMethodType::StripeCheckout)
+        && (crate::core::payments::stays_payable_until_cancelled_at_connector(payment_method_type)
             || crate::core::payments::is_mercadopago_order(connector, connector_transaction_id)
             || crate::core::payments::is_unpaid_mercadopago_checkout_pro(
                 connector,
@@ -6379,6 +6379,31 @@ mod refused_void_tests {
             Some("stripe"),
             Some("cs_test_a1B2c3D4e5F6g7H8i9J0"),
             None,
+        ));
+    }
+
+    #[test]
+    fn a_nave_payment_request_keeps_waiting() {
+        const PAYMENT_REQUEST_ID: &str = "ebac56ab-89f2-4419-941e-670f801d9c7b";
+        assert!(waiting_void(
+            Some(PaymentMethodType::Nave),
+            "nave",
+            Some(PAYMENT_REQUEST_ID)
+        ));
+        // Only while it was waiting for the customer.
+        assert!(!refused_void_keeps_waiting(
+            "Void",
+            AttemptStatus::Charged,
+            Some(PaymentMethodType::Nave),
+            Some("nave"),
+            Some(PAYMENT_REQUEST_ID),
+            None,
+        ));
+        // A direct card has nothing left to pay.
+        assert!(!waiting_void(
+            Some(PaymentMethodType::Credit),
+            "nave",
+            Some(PAYMENT_REQUEST_ID)
         ));
     }
 
