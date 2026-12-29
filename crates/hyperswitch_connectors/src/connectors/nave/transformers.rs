@@ -13,6 +13,7 @@
 
 use common_enums::enums;
 use common_utils::{
+    date_time,
     errors::CustomResult,
     pii::Email,
     request::Method,
@@ -41,8 +42,9 @@ use hyperswitch_interfaces::{
     errors,
 };
 use hyperswitch_masking::{PeekInterface, Secret};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use time::OffsetDateTime;
 
 use crate::{
     types::ResponseRouterData,
@@ -80,6 +82,10 @@ const UNCERTAIN_REFUND_CODES: [&str; 3] = [
 ];
 /// The router keeps a refund pending on a 5xx, and fails it on any other error.
 const UNCERTAIN_REFUND_STATUS_CODE: u16 = 504;
+
+/// How old a listed refund may be and still be the one just asked for. An older one of the same
+/// amount is another refund: taking it would confirm money that was never returned.
+const NEW_REFUND_MAX_AGE: time::Duration = time::Duration::minutes(2);
 
 /// Attempt metadata key: which kind of payment request the attempt created.
 const REQUEST_TYPE_KEY: &str = "nave_request_type";
@@ -123,6 +129,16 @@ where
     Ok(Option::<Value>::deserialize(deserializer)?
         .as_ref()
         .and_then(value_text))
+}
+
+/// A nested value of another shape is left out on its own.
+fn lenient_value<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    Ok(Option::<Value>::deserialize(deserializer)?
+        .and_then(|value| serde_json::from_value(value).ok()))
 }
 
 fn metadata_text<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
@@ -695,9 +711,8 @@ impl TryFrom<&NaveRouterData<&PaymentsAuthorizeRouterData>> for NaveAuthorizeReq
                 }
                 Ok(Self::Payment(Box::new(NavePaymentCreateRequest {
                     external_payment_id,
-                    external_payment_datetime:
-                        common_utils::date_time::date_as_yyyymmddthhmmssmmmz()
-                            .change_context(errors::ConnectorError::RequestEncodingFailed)?,
+                    external_payment_datetime: date_time::date_as_yyyymmddthhmmssmmmz()
+                        .change_context(errors::ConnectorError::RequestEncodingFailed)?,
                     soft_descriptor: router_data
                         .request
                         .billing_descriptor
@@ -766,7 +781,7 @@ fn qr_code_information(
 ) -> CustomResult<Value, errors::ConnectorError> {
     let image = QrImage::new_from_data(qr_data.clone())
         .change_context(errors::ConnectorError::ResponseHandlingFailed)?;
-    let expires_at = common_utils::date_time::now_unix_timestamp() + duration_seconds;
+    let expires_at = date_time::now_unix_timestamp() + duration_seconds;
     serde_json::to_value(api_models::payments::QrCodeInformation::QrCodeUrl {
         image_data_url: url::Url::parse(&image.data)
             .change_context(errors::ConnectorError::ResponseHandlingFailed)?,
@@ -909,7 +924,7 @@ pub struct NaveAuthData {
     pub reason: Option<String>,
     #[serde(default, deserialize_with = "lenient_text")]
     pub gateway_reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_value")]
     pub ticket: Option<NaveTicket>,
 }
 
@@ -922,9 +937,9 @@ pub struct NaveTransaction {
     #[serde(default, deserialize_with = "lenient_text")]
     pub transaction_type: Option<String>,
     /// Without the interest of an installment plan.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_value")]
     pub amount: Option<NaveMoney>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_value")]
     pub auth_data: Option<NaveAuthData>,
 }
 
@@ -937,6 +952,15 @@ impl NaveTransaction {
                 "CANCEL" | "PARTIAL_CANCEL" | "REFUND" | "PARTIAL_REFUND"
             )
         })
+    }
+
+    fn is_new(&self) -> bool {
+        self.creation_date
+            .as_deref()
+            .and_then(|date| {
+                OffsetDateTime::parse(date, &time::format_description::well_known::Rfc3339).ok()
+            })
+            .is_some_and(|created| date_time::now().assume_utc() - created <= NEW_REFUND_MAX_AGE)
     }
 
     /// Nave lists the attempts it rejected too: only an approved one moved money.
@@ -963,7 +987,7 @@ pub struct NavePayment {
     pub payment_code: Option<String>,
     #[serde(default)]
     pub status: Option<NaveStatus>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_value")]
     pub transactions: Option<Vec<NaveTransaction>>,
 }
 
@@ -1009,16 +1033,13 @@ impl NavePayment {
             .and_then(|transaction| transaction.auth_data.as_ref())
     }
 
-    /// The newest listed refund of this amount: the one a refund request has just created.
-    fn newest_refund(
-        &self,
-        amount: MinorUnit,
-        currency: enums::Currency,
-    ) -> Option<&NaveTransaction> {
+    /// The refund of this amount that a request has just created, when Nave already lists it.
+    fn new_refund(&self, amount: MinorUnit, currency: enums::Currency) -> Option<&NaveTransaction> {
         self.transactions()
             .iter()
             .filter(|transaction| {
                 transaction.is_refund()
+                    && transaction.is_new()
                     && transaction
                         .amount
                         .as_ref()
@@ -1310,7 +1331,14 @@ impl From<&PaymentsSyncRouterData> for NaveSyncTarget {
             return Self::Payment(payment_id.to_string());
         }
         match stored_transaction_id(item) {
-            Some(id) if is_payment_request_attempt(item) => Self::PaymentRequest(id),
+            Some(id)
+                if is_payment_request_attempt(
+                    item.payment_method,
+                    item.request.connector_meta.as_ref(),
+                ) =>
+            {
+                Self::PaymentRequest(id)
+            }
             Some(id) => Self::Payment(id),
             None => Self::ExternalReference(item.connector_request_reference_id.clone()),
         }
@@ -1325,9 +1353,12 @@ fn stored_transaction_id(item: &PaymentsSyncRouterData) -> Option<String> {
         .filter(|id| !id.trim().is_empty())
 }
 
-fn is_payment_request_attempt(item: &PaymentsSyncRouterData) -> bool {
-    item.payment_method == enums::PaymentMethod::Wallet
-        || metadata_text(item.request.connector_meta.as_ref(), REQUEST_TYPE_KEY).is_some()
+fn is_payment_request_attempt(
+    payment_method: enums::PaymentMethod,
+    connector_metadata: Option<&Value>,
+) -> bool {
+    payment_method == enums::PaymentMethod::Wallet
+        || metadata_text(connector_metadata, REQUEST_TYPE_KEY).is_some()
 }
 
 /// `GET /payments/external_payment_id/{reference}`: partial payments, without transactions.
@@ -1380,7 +1411,11 @@ fn listed_payment_outcome(
     });
     match outcome {
         Some((status, _))
-            if status != enums::AttemptStatus::Charged && is_payment_request_attempt(item) =>
+            if status != enums::AttemptStatus::Charged
+                && is_payment_request_attempt(
+                    item.payment_method,
+                    item.request.connector_meta.as_ref(),
+                ) =>
         {
             None
         }
@@ -1556,6 +1591,18 @@ impl Default for NaveCancelRequest {
     }
 }
 
+/// A card attempt holds the id of a payment. Nave would not find a payment request with it, which
+/// reads as "nobody can pay it", and a card that may still be charged would be voided.
+pub fn cancellable_payment_request_id(
+    item: &PaymentsCancelRouterData,
+) -> CustomResult<&str, errors::ConnectorError> {
+    if is_payment_request_attempt(item.payment_method, item.request.connector_meta.as_ref()) {
+        Ok(&item.request.connector_transaction_id)
+    } else {
+        Err(not_supported("Cancelling a card charge"))
+    }
+}
+
 pub fn cancelled_payment_request_response(
     data: PaymentsCancelRouterData,
 ) -> PaymentsCancelRouterData {
@@ -1666,8 +1713,7 @@ pub fn executed_refund_response(
     data: RefundsRouterData<Execute>,
     http_code: u16,
 ) -> RefundsRouterData<Execute> {
-    let transaction =
-        payment.newest_refund(data.request.minor_refund_amount, data.request.currency);
+    let transaction = payment.new_refund(data.request.minor_refund_amount, data.request.currency);
     let refund = transaction.and_then(|transaction| {
         transaction
             .id
@@ -1827,13 +1873,22 @@ mod tests {
     use std::str::FromStr;
 
     use hyperswitch_domain_models::{
+        connector_endpoints::Connectors,
         payment_address::PaymentAddress,
-        router_flow_types::{access_token_auth::AccessTokenAuth, payments::Authorize},
-        router_request_types::{AccessTokenRequestData, PaymentsAuthorizeData, SyncRequestType},
+        router_flow_types::{
+            access_token_auth::AccessTokenAuth,
+            payments::{Authorize, Void},
+        },
+        router_request_types::{
+            AccessTokenRequestData, PaymentsAuthorizeData, PaymentsCancelData, SyncRequestType,
+        },
     };
+    use hyperswitch_interfaces::api::ConnectorIntegration;
     use serde_json::json;
+    use time::format_description::well_known::Rfc3339;
 
     use super::*;
+    use crate::connectors::Nave;
 
     const ATTEMPT_ID: &str = "pay_Q3bXmkf8yH2JD6x1Ns9V_1";
     const POS_ID: &str = "7a1f2c3d-0000-4000-8000-000000000001";
@@ -2523,7 +2578,7 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("data:image/png;base64"));
-        let now_ms = common_utils::date_time::now_unix_timestamp() * 1000;
+        let now_ms = date_time::now_unix_timestamp() * 1000;
         let shown_until = metadata["display_to_timestamp"].as_i64().unwrap();
         assert!((now_ms + 590_000..=now_ms + 600_000).contains(&shown_until));
 
@@ -2955,6 +3010,22 @@ mod tests {
         assert_eq!(refundable_payment_id(&data).unwrap(), PAYMENT_ID);
     }
 
+    fn now() -> String {
+        date_time::now().assume_utc().format(&Rfc3339).unwrap()
+    }
+
+    fn older_refund() -> Value {
+        let date = "2026-05-15T20:14:57.491Z";
+        transaction("older", "PARTIAL_REFUND", "20.50", "APPROVED", date)
+    }
+
+    fn access_token() -> AccessToken {
+        AccessToken {
+            token: Secret::new("sample_token".to_string()),
+            expires: 60,
+        }
+    }
+
     #[test]
     fn a_refund_is_the_newest_transaction_of_its_amount() {
         let execute = |transactions: Value| {
@@ -2964,9 +3035,8 @@ mod tests {
                 200,
             )
         };
-        let older = transaction("older", "PARTIAL_REFUND", "20.50", "APPROVED", "2026-05-15");
-        let newest =
-            |status| transaction(REFUND_ID, "PARTIAL_REFUND", "20.50", status, "2026-05-16");
+        let older = older_refund();
+        let newest = |status| transaction(REFUND_ID, "PARTIAL_REFUND", "20.50", status, &now());
 
         let response = execute(json!([newest("APPROVED"), purchase("APPROVED"), older]))
             .response
@@ -2984,9 +3054,46 @@ mod tests {
         let response = execute(json!([older, newest("PENDING")])).response.unwrap();
         assert_eq!(response.refund_status, enums::RefundStatus::Pending);
 
-        // Accepted but not listed: a 5xx keeps it pending in the router, without an id.
-        let error = execute(json!([purchase("APPROVED")])).response.unwrap_err();
-        assert!((500..=511).contains(&error.status_code));
+        // Accepted but not listed: a 5xx keeps it pending in the router, without an id. An earlier
+        // refund of the same amount, or one without a readable date, is not proof of this one.
+        let undated = transaction("undated", "PARTIAL_REFUND", "20.50", "APPROVED", "today");
+        for listed in [
+            json!([purchase("APPROVED")]),
+            json!([purchase("APPROVED"), older]),
+            json!([purchase("APPROVED"), undated]),
+        ] {
+            let error = execute(listed).response.unwrap_err();
+            assert_eq!(error.code, "REFUND_NOT_LISTED");
+            assert!((500..=511).contains(&error.status_code));
+        }
+    }
+
+    #[test]
+    fn a_refund_request_carries_its_idempotency_key() {
+        let mut data = refund::<Execute>(2_050);
+        data.access_token = Some(access_token());
+        let headers = ConnectorIntegration::<Execute, _, _>::get_headers(
+            Nave::new(),
+            &data,
+            &Connectors::default(),
+        )
+        .unwrap();
+        assert!(headers.contains(&(
+            IDEMPOTENCY_KEY_HEADER.to_string(),
+            "ref_nave_1".to_string().into()
+        )));
+    }
+
+    #[test]
+    fn a_refund_without_an_id_is_not_asked_for() {
+        let mut data = refund::<RSync>(2_050);
+        data.access_token = Some(access_token());
+        let request = ConnectorIntegration::<RSync, _, _>::build_request(
+            Nave::new(),
+            &data,
+            &Connectors::default(),
+        );
+        assert!(request.unwrap().is_none());
     }
 
     #[test]
@@ -3034,7 +3141,75 @@ mod tests {
         assert_eq!(status_code("REFUND_PERIOD_EXPIRED"), 409);
     }
 
+    #[test]
+    fn an_unexpected_nested_field_keeps_the_payment_status() {
+        for transactions in [
+            json!("none"),
+            json!([{ "id": PURCHASE_ID, "amount": "100.00" }]),
+            json!([{ "id": PURCHASE_ID, "auth_data": "APPROVED" }]),
+            json!([{ "id": PURCHASE_ID, "auth_data": { "status": "APPROVED", "ticket": 4 } }]),
+        ] {
+            let payment: NavePayment = serde_json::from_value(json!({
+                "id": PAYMENT_ID,
+                "status": { "name": "APPROVED" },
+                "transactions": transactions
+            }))
+            .unwrap();
+            assert_eq!(payment.state(), NavePaymentState::Paid);
+        }
+    }
+
     // ---- cancel, errors and notifications --------------------------------------------------
+
+    fn cancel_url(
+        payment_method: enums::PaymentMethod,
+        connector_meta: Option<Value>,
+    ) -> CustomResult<String, errors::ConnectorError> {
+        let request = PaymentsCancelData {
+            amount: None,
+            currency: Some(enums::Currency::ARS),
+            connector_transaction_id: REQUEST_ID.to_string(),
+            cancellation_reason: None,
+            connector_meta,
+            browser_info: None,
+            metadata: None,
+            minor_amount: None,
+            webhook_url: None,
+            capture_method: None,
+            split_payments: None,
+            merchant_order_reference_id: None,
+            payment_method_type: None,
+            feature_metadata: None,
+            payment_method_data: None,
+            mandate_id: None,
+        };
+        let mut connectors = Connectors::default();
+        connectors.nave.sandbox_base_url = "https://sandbox.example".to_string();
+        ConnectorIntegration::<Void, _, _>::get_url(
+            Nave::new(),
+            &router_data(request, enums::AttemptStatus::Pending, payment_method),
+            &connectors,
+        )
+    }
+
+    #[test]
+    fn only_a_payment_request_can_be_cancelled() {
+        let url = format!("https://sandbox.example/payment_requests/{REQUEST_ID}");
+        let checkout = json!({ "nave_request_type": "checkout" });
+        assert_eq!(
+            cancel_url(enums::PaymentMethod::Wallet, Some(checkout)).unwrap(),
+            url
+        );
+        assert_eq!(cancel_url(enums::PaymentMethod::Wallet, None).unwrap(), url);
+
+        // Its id is the one of a payment: "not found" would void a card that may be charged.
+        assert!(matches!(
+            cancel_url(enums::PaymentMethod::Card, None)
+                .unwrap_err()
+                .current_context(),
+            errors::ConnectorError::NotSupported { .. }
+        ));
+    }
 
     #[test]
     fn a_refused_cancel_voids_only_what_nobody_can_pay() {

@@ -566,7 +566,7 @@ impl ConnectorIntegration<Void, PaymentsCancelData, PaymentsResponseData> for Na
         let base_url = api_url(&connectors.nave, req.test_mode, is_point)?;
         Ok(payment_request_url(
             base_url,
-            &req.request.connector_transaction_id,
+            nave::cancellable_payment_request_id(req)?,
         ))
     }
 
