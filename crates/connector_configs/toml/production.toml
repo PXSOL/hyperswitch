@@ -9300,3 +9300,38 @@ label="Webpay Plus Mall store (child) commerce code; leave empty unless the acco
 placeholder="Enter the store commerce code"
 required=false
 type="Text"
+
+[nave]
+[[nave.credit]]
+  payment_method_type = "Mastercard"
+[[nave.credit]]
+  payment_method_type = "Visa"
+[[nave.credit]]
+  payment_method_type = "AmericanExpress"
+[[nave.debit]]
+  payment_method_type = "Mastercard"
+[[nave.debit]]
+  payment_method_type = "Visa"
+[[nave.wallet]]
+  payment_method_type = "nave"
+[nave.connector_auth.BodyKey]
+api_key="Client secret"
+key1="Client id"
+[nave.metadata.pos_id]
+name="pos_id"
+label="Point of sale id (Nave > Integraciones > Sistema de gestion)"
+placeholder="Enter the pos_id"
+required=true
+type="Text"
+[nave.metadata.qr_pos_id]
+name="qr_pos_id"
+label="Point of sale id of the printed QR; leave empty to show a new QR per charge"
+placeholder="Enter the pos_id of the printed QR"
+required=false
+type="Text"
+[nave.metadata.point_pos_id]
+name="point_pos_id"
+label="Point of sale id of the Nave Point terminal; leave empty to use the main one"
+placeholder="Enter the pos_id of the terminal"
+required=false
+type="Text"

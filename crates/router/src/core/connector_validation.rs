@@ -441,6 +441,11 @@ impl ConnectorAuthTypeAndMetadataValidation<'_> {
                 netcetera::transformers::NetceteraMetaData::try_from(self.connector_meta_data)?;
                 Ok(())
             }
+            api_enums::Connector::Nave => {
+                nave::transformers::NaveAuthType::try_from(self.auth_type)?;
+                nave::transformers::NaveAccountConfig::try_from(self.connector_meta_data)?;
+                Ok(())
+            }
             api_enums::Connector::Nexinets => {
                 nexinets::transformers::NexinetsAuthType::try_from(self.auth_type)?;
                 Ok(())

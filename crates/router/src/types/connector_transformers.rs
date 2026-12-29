@@ -128,6 +128,7 @@ impl ForeignTryFrom<api_enums::Connector> for euclid::enums::RoutableConnectors 
                     message: "netcetera is not a routable connector".to_string(),
                 })?
             }
+            api_enums::Connector::Nave => Self::Nave,
             api_enums::Connector::Nexinets => Self::Nexinets,
             api_enums::Connector::Nexixpay => Self::Nexixpay,
             api_enums::Connector::Nmi => Self::Nmi,

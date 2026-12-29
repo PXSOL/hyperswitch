@@ -476,6 +476,9 @@ impl TryFrom<&PaymentMethodData> for SalePaymentMethod {
                 | WalletData::IzipayCheckout {}
                 | WalletData::MercadoPagoCheckoutPro {}
                 | WalletData::MercadoPagoQr {}
+                | WalletData::NaveCheckout {}
+                | WalletData::NaveQr {}
+                | WalletData::NavePoint {}
                 | WalletData::MercadoPagoPoint {}
                 | WalletData::RevolutPay(_) => Err(errors::ConnectorError::NotSupported {
                     message: "Wallet".to_string(),

@@ -4008,6 +4008,9 @@ impl GetPaymentMethodType for WalletData {
             Self::WompiCheckout {} => api_enums::PaymentMethodType::Wompi,
             Self::StripeCheckout {} => api_enums::PaymentMethodType::StripeCheckout,
             Self::IzipayCheckout {} => api_enums::PaymentMethodType::Izipay,
+            Self::NaveCheckout {} | Self::NaveQr {} | Self::NavePoint {} => {
+                api_enums::PaymentMethodType::Nave
+            }
             Self::Paze(_) => api_enums::PaymentMethodType::Paze,
             Self::SamsungPay(_) => api_enums::PaymentMethodType::SamsungPay,
             Self::TwintRedirect {} => api_enums::PaymentMethodType::Twint,
@@ -5521,6 +5524,15 @@ pub enum WalletData {
     /// The wallet data for Izipay's hosted checkout redirect (Izipay Peru)
     #[schema(title = "IzipayCheckout")]
     IzipayCheckout {},
+    /// The wallet data for Nave's hosted checkout redirect (Banco Galicia, Argentina)
+    #[schema(title = "NaveCheckout")]
+    NaveCheckout {},
+    /// The wallet data for a Nave in-person interoperable QR
+    #[schema(title = "NaveQr")]
+    NaveQr {},
+    /// The wallet data for Nave Point (in-person card terminal)
+    #[schema(title = "NavePoint")]
+    NavePoint {},
     /// The wallet data for Paysera
     #[schema(title = "Paysera")]
     #[smithy(value_type = "PayseraData")]
@@ -5642,6 +5654,9 @@ impl GetAddressFromPaymentMethodData for WalletData {
             | Self::WompiCheckout {}
             | Self::StripeCheckout {}
             | Self::IzipayCheckout {}
+            | Self::NaveCheckout {}
+            | Self::NaveQr {}
+            | Self::NavePoint {}
             | Self::Paze(_)
             | Self::SamsungPay(_)
             | Self::TwintRedirect {}

@@ -2,6 +2,7 @@ use hyperswitch_domain_models::{
     payment_method_data::{PaymentMethodData, WalletData},
     router_response_types::RedirectForm,
 };
+use hyperswitch_masking::{PeekInterface, Secret};
 use router::types::{self, api, storage::enums};
 use test_utils::connector_auth;
 
@@ -61,7 +62,7 @@ async fn should_authorize_hosted_checkout_payment() {
                 currency: enums::Currency::COP,
                 amount: 150000,
                 minor_amount: types::MinorUnit::new(150000),
-                router_return_url: Some("https://hyperswitch.io/return".to_string()),
+                router_return_url: Some(Secret::new("https://hyperswitch.io/return".to_string())),
                 ..utils::PaymentAuthorizeType::default().0
             }),
             get_default_payment_info(),
@@ -82,7 +83,7 @@ async fn should_authorize_hosted_checkout_payment() {
             redirection_data, ..
         } => match *redirection_data {
             Some(RedirectForm::Form { endpoint, .. }) => {
-                assert_eq!(endpoint, "https://checkout.wompi.co/p/");
+                assert_eq!(endpoint.peek(), "https://checkout.wompi.co/p/");
             }
             other => panic!("expected a RedirectForm::Form, got {other:?}"),
         },

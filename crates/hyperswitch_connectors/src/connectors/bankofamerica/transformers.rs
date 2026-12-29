@@ -333,6 +333,9 @@ impl TryFrom<&SetupMandateRouterData> for BankOfAmericaPaymentsRequest {
                 | WalletData::IzipayCheckout {}
                 | WalletData::MercadoPagoCheckoutPro {}
                 | WalletData::MercadoPagoQr {}
+                | WalletData::NaveCheckout {}
+                | WalletData::NaveQr {}
+                | WalletData::NavePoint {}
                 | WalletData::MercadoPagoPoint {} => Err(errors::ConnectorError::NotImplemented(
                     utils::get_unimplemented_payment_method_error_message("BankOfAmerica"),
                 ))?,
@@ -1143,6 +1146,9 @@ impl TryFrom<&BankOfAmericaRouterData<&PaymentsAuthorizeRouterData>>
                         | WalletData::IzipayCheckout {}
                         | WalletData::MercadoPagoCheckoutPro {}
                         | WalletData::MercadoPagoQr {}
+                        | WalletData::NaveCheckout {}
+                        | WalletData::NaveQr {}
+                        | WalletData::NavePoint {}
                         | WalletData::MercadoPagoPoint {} => {
                             Err(errors::ConnectorError::NotImplemented(
                                 utils::get_unimplemented_payment_method_error_message(

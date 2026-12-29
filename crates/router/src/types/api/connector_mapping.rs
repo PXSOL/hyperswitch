@@ -506,6 +506,7 @@ impl ConnectorData {
                 enums::Connector::Netcetera => {
                     Ok(ConnectorEnum::Old(Box::new(&connector::Netcetera)))
                 }
+                enums::Connector::Nave => Ok(ConnectorEnum::Old(Box::new(connector::Nave::new()))),
                 enums::Connector::Nexinets => {
                     Ok(ConnectorEnum::Old(Box::new(&connector::Nexinets)))
                 }

@@ -81,6 +81,7 @@ mod mollie;
 mod moneris;
 mod mpgs;
 mod multisafepay;
+mod nave;
 mod netcetera;
 mod nexinets;
 mod nexixpay;

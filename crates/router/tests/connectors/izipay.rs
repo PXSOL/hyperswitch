@@ -7,7 +7,7 @@ use hyperswitch_domain_models::{
     payment_method_data::{PaymentMethodData, WalletData},
     router_response_types::RedirectForm,
 };
-use hyperswitch_masking::Secret;
+use hyperswitch_masking::{PeekInterface, Secret};
 use router::types::{self, api, storage::enums};
 use test_utils::connector_auth;
 
@@ -84,7 +84,7 @@ async fn should_authorize_hosted_checkout_payment() {
                 currency: enums::Currency::PEN,
                 amount: 199,
                 minor_amount: types::MinorUnit::new(199),
-                router_return_url: Some("https://hyperswitch.io/return".to_string()),
+                router_return_url: Some(Secret::new("https://hyperswitch.io/return".to_string())),
                 // Izipay's hosted page does not submit a payment without the buyer document.
                 metadata: Some(serde_json::json!({
                     "buyer_document_type": "DNI",
@@ -110,7 +110,7 @@ async fn should_authorize_hosted_checkout_payment() {
             redirection_data, ..
         } => match *redirection_data {
             Some(RedirectForm::Html { html_data }) => {
-                assert!(html_data.contains("sandbox-checkout.izipay.pe"));
+                assert!(html_data.peek().contains("sandbox-checkout.izipay.pe"));
             }
             other => panic!("expected a RedirectForm::Html, got {other:?}"),
         },

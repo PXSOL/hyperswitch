@@ -190,6 +190,12 @@ pub struct ConfigMetadata {
     pub mall_child_commerce_code: Option<InputData>,
     /// Webpay: the currency the commerce code charges (CLP or USD).
     pub commerce_currency: Option<InputData>,
+    /// Nave: the point of sale that charges.
+    pub pos_id: Option<InputData>,
+    /// Nave: the point of sale of a printed QR.
+    pub qr_pos_id: Option<InputData>,
+    /// Nave: the point of sale of a Nave Point terminal.
+    pub point_pos_id: Option<InputData>,
     pub region: Option<InputData>,
     pub pricing_type: Option<InputData>,
     pub source_balance_account: Option<InputData>,
@@ -410,6 +416,7 @@ pub struct ConnectorConfig {
     pub moneris: Option<ConnectorTomlConfig>,
     pub mpgs: Option<ConnectorTomlConfig>,
     pub multisafepay: Option<ConnectorTomlConfig>,
+    pub nave: Option<ConnectorTomlConfig>,
     pub nexinets: Option<ConnectorTomlConfig>,
     pub nexixpay: Option<ConnectorTomlConfig>,
     pub payconex: Option<ConnectorTomlConfig>,
@@ -707,6 +714,7 @@ impl ConnectorConfig {
             Connector::Mollie => Ok(connector_data.mollie),
             Connector::Moneris => Ok(connector_data.moneris),
             Connector::Multisafepay => Ok(connector_data.multisafepay),
+            Connector::Nave => Ok(connector_data.nave),
             Connector::Nexinets => Ok(connector_data.nexinets),
             Connector::Nexixpay => Ok(connector_data.nexixpay),
             Connector::Prophetpay => Ok(connector_data.prophetpay),

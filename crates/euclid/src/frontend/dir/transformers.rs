@@ -93,6 +93,7 @@ impl IntoDirValue for (global_enums::PaymentMethodType, global_enums::PaymentMet
                 Ok(dirval!(WalletType = StripeCheckout))
             }
             global_enums::PaymentMethodType::Izipay => Ok(dirval!(WalletType = Izipay)),
+            global_enums::PaymentMethodType::Nave => Ok(dirval!(WalletType = Nave)),
             global_enums::PaymentMethodType::Cashapp => Ok(dirval!(WalletType = Cashapp)),
             global_enums::PaymentMethodType::Multibanco => {
                 Ok(dirval!(BankTransferType = Multibanco))

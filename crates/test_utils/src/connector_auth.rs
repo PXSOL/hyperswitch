@@ -96,6 +96,7 @@ pub struct ConnectorAuthentication {
     pub mpgs: Option<HeaderKey>,
     pub multisafepay: Option<HeaderKey>,
     pub netcetera: Option<HeaderKey>,
+    pub nave: Option<BodyKey>,
     pub nexinets: Option<BodyKey>,
     pub nexixpay: Option<HeaderKey>,
     pub nomupay: Option<BodyKey>,

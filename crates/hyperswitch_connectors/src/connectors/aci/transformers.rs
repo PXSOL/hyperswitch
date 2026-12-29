@@ -244,6 +244,9 @@ impl TryFrom<(&WalletData, &PaymentsAuthorizeRouterData)> for PaymentDetails {
             | WalletData::IzipayCheckout {}
             | WalletData::MercadoPagoCheckoutPro {}
             | WalletData::MercadoPagoQr {}
+            | WalletData::NaveCheckout {}
+            | WalletData::NaveQr {}
+            | WalletData::NavePoint {}
             | WalletData::MercadoPagoPoint {} => Err(errors::ConnectorError::NotImplemented(
                 "Payment method".to_string(),
             ))?,

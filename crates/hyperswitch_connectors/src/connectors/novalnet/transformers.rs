@@ -443,6 +443,9 @@ impl TryFrom<&NovalnetRouterData<&PaymentsAuthorizeRouterData>> for NovalnetPaym
                     | WalletDataPaymentMethod::IzipayCheckout {}
                     | WalletDataPaymentMethod::MercadoPagoCheckoutPro {}
                     | WalletDataPaymentMethod::MercadoPagoQr {}
+                    | WalletDataPaymentMethod::NaveCheckout {}
+                    | WalletDataPaymentMethod::NaveQr {}
+                    | WalletDataPaymentMethod::NavePoint {}
                     | WalletDataPaymentMethod::MercadoPagoPoint {}
                     | WalletDataPaymentMethod::Mifinity(_) => {
                         Err(errors::ConnectorError::NotImplemented(
@@ -1934,6 +1937,9 @@ impl TryFrom<&SetupMandateRouterData> for NovalnetPaymentsRequest {
                 | WalletDataPaymentMethod::IzipayCheckout {}
                 | WalletDataPaymentMethod::MercadoPagoCheckoutPro {}
                 | WalletDataPaymentMethod::MercadoPagoQr {}
+                | WalletDataPaymentMethod::NaveCheckout {}
+                | WalletDataPaymentMethod::NaveQr {}
+                | WalletDataPaymentMethod::NavePoint {}
                 | WalletDataPaymentMethod::MercadoPagoPoint {}
                 | WalletDataPaymentMethod::Mifinity(_) => {
                     Err(errors::ConnectorError::NotImplemented(

@@ -679,7 +679,8 @@ impl ConnectorIntegration<Authorize, PaymentsAuthorizeData, PaymentsResponseData
                         | common_enums::PaymentMethodType::Wompi
                         | common_enums::PaymentMethodType::StripeCheckout
                         | common_enums::PaymentMethodType::Ted
-                        | common_enums::PaymentMethodType::Izipay,
+                        | common_enums::PaymentMethodType::Izipay
+                        | common_enums::PaymentMethodType::Nave,
                     ) => Err(error_stack::report!(errors::ConnectorError::NotSupported {
                         message: payment_method_type.to_string(),
                         connector: "klarna".into(),
@@ -974,7 +975,8 @@ impl ConnectorIntegration<Authorize, PaymentsAuthorizeData, PaymentsResponseData
                         | common_enums::PaymentMethodType::Wompi
                         | common_enums::PaymentMethodType::StripeCheckout
                         | common_enums::PaymentMethodType::Ted
-                        | common_enums::PaymentMethodType::Izipay,
+                        | common_enums::PaymentMethodType::Izipay
+                        | common_enums::PaymentMethodType::Nave,
                     ) => Err(error_stack::report!(errors::ConnectorError::NotSupported {
                         message: payment_method_type.to_string(),
                         connector: "klarna".into(),
