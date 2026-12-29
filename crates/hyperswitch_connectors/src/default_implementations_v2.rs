@@ -545,6 +545,7 @@ default_imp_for_new_connector_integration_payment!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -741,6 +742,7 @@ default_imp_for_new_connector_integration_refund!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -917,6 +919,7 @@ default_imp_for_new_connector_integration_connector_authentication_token!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -1100,6 +1103,7 @@ default_imp_for_new_connector_integration_connector_access_token!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -1288,6 +1292,7 @@ default_imp_for_new_connector_integration_accept_dispute!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -1477,6 +1482,7 @@ default_imp_for_new_connector_integration_fetch_disputes!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -1666,6 +1672,7 @@ default_imp_for_new_connector_integration_dispute_sync!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -1854,6 +1861,7 @@ default_imp_for_new_connector_integration_defend_dispute!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -2041,6 +2049,7 @@ default_imp_for_new_connector_integration_submit_evidence!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -2239,6 +2248,7 @@ default_imp_for_new_connector_integration_file_upload!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -2429,6 +2439,7 @@ default_imp_for_new_connector_integration_payouts_create!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -2619,6 +2630,7 @@ default_imp_for_new_connector_integration_payouts_eligibility!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -2809,6 +2821,7 @@ default_imp_for_new_connector_integration_payouts_fulfill!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -2999,6 +3012,7 @@ default_imp_for_new_connector_integration_payouts_cancel!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -3189,6 +3203,7 @@ default_imp_for_new_connector_integration_payouts_quote!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -3379,6 +3394,7 @@ default_imp_for_new_connector_integration_payouts_recipient!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -3569,6 +3585,7 @@ default_imp_for_new_connector_integration_payouts_sync!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -3759,6 +3776,7 @@ default_imp_for_new_connector_integration_payouts_recipient_account!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -3947,6 +3965,7 @@ default_imp_for_new_connector_integration_webhook_source_verification!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -4137,6 +4156,7 @@ default_imp_for_new_connector_integration_frm_sale!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -4327,6 +4347,7 @@ default_imp_for_new_connector_integration_frm_checkout!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -4517,6 +4538,7 @@ default_imp_for_new_connector_integration_frm_transaction!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -4707,6 +4729,7 @@ default_imp_for_new_connector_integration_frm_fulfillment!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -4897,6 +4920,7 @@ default_imp_for_new_connector_integration_frm_record_return!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -5083,6 +5107,7 @@ default_imp_for_new_connector_integration_revoking_mandates!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -5245,6 +5270,7 @@ default_imp_for_new_connector_integration_frm_payout!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -5399,6 +5425,7 @@ default_imp_for_new_connector_integration_frm!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -5584,6 +5611,7 @@ default_imp_for_new_connector_integration_connector_authentication!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -5770,6 +5798,7 @@ default_imp_for_new_connector_integration_revenue_recovery!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -5986,6 +6015,7 @@ default_imp_for_new_connector_integration_external_vault!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -6174,6 +6204,7 @@ default_imp_for_new_connector_integration_external_vault_proxy!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );
 
@@ -6370,5 +6401,6 @@ default_imp_for_new_connector_integration_webhook_register!(
     connectors::Payway,
     connectors::Wompi,
     connectors::Izipay,
+    connectors::Nave,
     connectors::Webpay
 );

@@ -91,6 +91,7 @@ pub mod mollie;
 pub mod moneris;
 pub mod mpgs;
 pub mod multisafepay;
+pub mod nave;
 pub mod netcetera;
 pub mod nexinets;
 pub mod nexixpay;
@@ -199,10 +200,10 @@ pub use self::{
     jpmorgan_orbital::JpmorganOrbital, juspaythreedsserver::Juspaythreedsserver,
     katapult::Katapult, klarna::Klarna, loonio::Loonio, mercadopago::Mercadopago,
     merchante::Merchante, mifinity::Mifinity, mollie::Mollie, moneris::Moneris, mpgs::Mpgs,
-    multisafepay::Multisafepay, netcetera::Netcetera, nexinets::Nexinets, nexixpay::Nexixpay,
-    nmi::Nmi, nomupay::Nomupay, noon::Noon, nordea::Nordea, novalnet::Novalnet, nsure::Nsure,
-    nuvei::Nuvei, opayo::Opayo, opennode::Opennode, paybox::Paybox, payconex::Payconex,
-    paydotcom::Paydotcom, payeezy::Payeezy, payjustnow::Payjustnow,
+    multisafepay::Multisafepay, nave::Nave, netcetera::Netcetera, nexinets::Nexinets,
+    nexixpay::Nexixpay, nmi::Nmi, nomupay::Nomupay, noon::Noon, nordea::Nordea, novalnet::Novalnet,
+    nsure::Nsure, nuvei::Nuvei, opayo::Opayo, opennode::Opennode, paybox::Paybox,
+    payconex::Payconex, paydotcom::Paydotcom, payeezy::Payeezy, payjustnow::Payjustnow,
     payjustnowinstore::Payjustnowinstore, payload::Payload, payme::Payme, paynearme::Paynearme,
     payone::Payone, paypal::Paypal, paysafe::Paysafe, paystack::Paystack, paytm::Paytm, payu::Payu,
     payway::Payway, peachpayments::Peachpayments, phonepe::Phonepe, placetopay::Placetopay,
