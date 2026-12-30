@@ -3399,17 +3399,19 @@ mod tests {
     }
 
     /// A sync of an attempt Mercado Pago never gave an id for (it answered 5xx to the charge),
-    /// created `minutes_ago`.
+    /// created `days_ago` and with this stored metadata.
     fn sync_without_id(
         payment_method: enums::PaymentMethod,
-        minutes_ago: Option<i64>,
+        days_ago: Option<i64>,
+        connector_meta: Option<serde_json::Value>,
     ) -> PaymentsSyncRouterData {
         let request = PaymentsSyncData {
             connector_transaction_id: ResponseId::NoResponseId,
             currency: enums::Currency::ARS,
             amount: MinorUnit::new(mercadopago::test_support::MINOR_AMOUNT),
-            attempt_created_at: minutes_ago
-                .map(|minutes| common_utils::date_time::now() - time::Duration::minutes(minutes)),
+            attempt_created_at: days_ago
+                .map(|days| common_utils::date_time::now() - time::Duration::days(days)),
+            connector_meta,
             ..Default::default()
         };
         let mut data: PaymentsSyncRouterData =
@@ -3439,20 +3441,27 @@ mod tests {
         .expect("the search is handled")
     }
 
-    fn assert_keeps_waiting(synced: &PaymentsSyncRouterData) {
+    /// Asserts the attempt keeps waiting, and returns the metadata the sync stores on it.
+    fn assert_keeps_waiting(synced: &PaymentsSyncRouterData) -> Option<serde_json::Value> {
         assert_eq!(synced.status, enums::AttemptStatus::Pending);
-        assert!(matches!(
-            synced.response,
+        match &synced.response {
             Ok(PaymentsResponseData::TransactionResponse {
                 resource_id: ResponseId::NoResponseId,
+                connector_metadata,
                 ..
-            })
-        ));
+            }) => connector_metadata.clone(),
+            response => panic!("expected a waiting attempt: {response:?}"),
+        }
+    }
+
+    fn missing_since(minutes_ago: i64) -> Option<serde_json::Value> {
+        let since = common_utils::date_time::now_unix_timestamp() - minutes_ago * 60;
+        Some(json!({ "mp_missing_since": since }))
     }
 
     #[test]
     fn card_sync_without_an_id_searches_by_our_reference() {
-        let data = sync_without_id(enums::PaymentMethod::Card, Some(5));
+        let data = sync_without_id(enums::PaymentMethod::Card, Some(0), None);
         let url = sync_url(&data).expect("the card is searched");
         assert!(
             url.ends_with(&format!(
@@ -3462,13 +3471,13 @@ mod tests {
             "{url}"
         );
         // Checkout Pro already did, with the same search.
-        let wallet = sync_without_id(enums::PaymentMethod::Wallet, Some(5));
+        let wallet = sync_without_id(enums::PaymentMethod::Wallet, Some(0), None);
         assert_eq!(sync_url(&wallet).expect("the wallet is searched"), url);
     }
 
     #[test]
     fn sync_without_an_id_is_refused_for_other_payment_methods() {
-        let data = sync_without_id(enums::PaymentMethod::BankTransfer, Some(5));
+        let data = sync_without_id(enums::PaymentMethod::BankTransfer, Some(0), None);
         assert!(matches!(
             sync_url(&data)
                 .expect_err("nothing to sync")
@@ -3479,7 +3488,7 @@ mod tests {
 
     #[test]
     fn card_found_by_our_reference_takes_its_real_status_and_id() {
-        let data = sync_without_id(enums::PaymentMethod::Card, Some(120));
+        let data = sync_without_id(enums::PaymentMethod::Card, Some(0), missing_since(120));
         let charged = sync_search(
             &data,
             json!([{ "id": 1, "status": "approved", "status_detail": "accredited" }]),
@@ -3505,17 +3514,30 @@ mod tests {
         assert_eq!(cancelled.status, enums::AttemptStatus::Voided);
     }
 
+    /// The wait starts at the first sync that misses the payment, not when the attempt was
+    /// created: a payment can be confirmed long after that.
     #[test]
-    fn card_missing_from_mercado_pago_fails_only_when_the_search_can_tell() {
-        const DAY: i64 = 60 * 24;
-        // Too recent, of unknown age, or older than what the search covers.
-        for minutes_ago in [Some(0), Some(59), None, Some(61 * DAY)] {
-            let data = sync_without_id(enums::PaymentMethod::Card, minutes_ago);
-            assert_keeps_waiting(&sync_search(&data, json!([])));
+    fn card_missing_from_mercado_pago_starts_the_wait_even_on_an_old_attempt() {
+        for days_ago in [0, 30] {
+            let data = sync_without_id(enums::PaymentMethod::Card, Some(days_ago), None);
+            let stored = assert_keeps_waiting(&sync_search(&data, json!([])));
+            let since = stored.unwrap()["mp_missing_since"].as_i64().unwrap();
+            assert!((common_utils::date_time::now_unix_timestamp() - since) < 60);
         }
+    }
 
-        for minutes_ago in [61, 59 * DAY] {
-            let data = sync_without_id(enums::PaymentMethod::Card, Some(minutes_ago));
+    #[test]
+    fn card_missing_from_mercado_pago_fails_after_an_hour_of_searches() {
+        let data = sync_without_id(enums::PaymentMethod::Card, Some(0), missing_since(59));
+        // Nothing new to store: the wait keeps its start.
+        assert_eq!(assert_keeps_waiting(&sync_search(&data, json!([]))), None);
+
+        for days_ago in [0, 59] {
+            let data = sync_without_id(
+                enums::PaymentMethod::Card,
+                Some(days_ago),
+                missing_since(61),
+            );
             let synced = sync_search(&data, json!([]));
             assert_eq!(synced.status, enums::AttemptStatus::Failure);
             let error = failure(&synced);
@@ -3523,12 +3545,18 @@ mod tests {
             assert_eq!(error.attempt_status, Some(enums::AttemptStatus::Failure));
             assert_eq!(error.connector_transaction_id, None);
         }
+
+        // Older than what the search covers, or of unknown age: missing proves nothing.
+        for days_ago in [Some(61), None] {
+            let data = sync_without_id(enums::PaymentMethod::Card, days_ago, missing_since(61));
+            assert_keeps_waiting(&sync_search(&data, json!([])));
+        }
     }
 
     #[test]
     fn checkout_pro_without_a_payment_keeps_waiting_whatever_its_age() {
-        let data = sync_without_id(enums::PaymentMethod::Wallet, Some(60 * 48));
-        assert_keeps_waiting(&sync_search(&data, json!([])));
+        let data = sync_without_id(enums::PaymentMethod::Wallet, Some(2), missing_since(61));
+        assert_eq!(assert_keeps_waiting(&sync_search(&data, json!([]))), None);
         for status in ["rejected", "cancelled"] {
             assert_keeps_waiting(&sync_search(&data, json!([{ "id": 1, "status": status }])));
         }

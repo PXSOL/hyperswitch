@@ -2146,7 +2146,7 @@ impl<F, T> TryFrom<ResponseRouterData<F, MercadopagoPSyncResponse, T, PaymentsRe
                                 | MercadopagoPaymentStatus::Cancelled
                         ) =>
                     {
-                        Ok(keep_waiting_for_payment(item.data))
+                        Ok(keep_waiting_for_payment(item.data, None))
                     }
                     Some(payment) => Self::try_from(ResponseRouterData {
                         response: payment,
@@ -2154,21 +2154,27 @@ impl<F, T> TryFrom<ResponseRouterData<F, MercadopagoPSyncResponse, T, PaymentsRe
                         http_code: item.http_code,
                     }),
                     // Empty search = the buyer hasn't paid yet.
-                    None => Ok(keep_waiting_for_payment(item.data)),
+                    None => Ok(keep_waiting_for_payment(item.data, None)),
                 }
             }
         }
     }
 }
 
-/// Age from which a card charge missing from the search is considered never created. Mercado
-/// Pago documents no delay for a payment to be listed; measured on 2026-12-30, an approved and a
-/// rejected one were listed in under 5 seconds. Sandbox accounts (`TEST-` tokens) listed none, so
-/// there an unanswered charge ends as failed even if it was created.
-const CARD_SEARCH_MIN_AGE: time::Duration = time::Duration::hours(1);
+/// How long, in seconds, the search has to keep missing a card charge before it is considered
+/// never created. Mercado Pago documents no delay for a payment to be listed; measured on
+/// 2026-12-30, an approved and a rejected one were listed in under 5 seconds. Sandbox accounts
+/// (`TEST-` tokens) listed none, so there an unanswered charge ends as failed even if it was
+/// created.
+const CARD_SEARCH_WAIT_SECONDS: i64 = 60 * 60;
 
-/// Age up to which a missing payment proves anything: the search covers the last 3 months by
-/// default, so an older charge may exist and not be listed.
+/// Key of the attempt's metadata with the time (Unix seconds) of the first sync that missed its
+/// payment. The wait counts from it and not from the attempt's creation, which can be long
+/// before the charge when a payment is created first and confirmed later.
+const MISSING_SINCE_KEY: &str = "mp_missing_since";
+
+/// Attempt age up to which a missing payment proves anything: the search covers the last 3
+/// months by default, so an older charge may exist and not be listed.
 const CARD_SEARCH_MAX_AGE: time::Duration = time::Duration::days(60);
 
 /// Sync outcome for a card attempt without a transaction id, searched by our
@@ -2191,17 +2197,27 @@ pub(super) fn sync_card_search(
         });
     }
 
+    let now = common_utils::date_time::now_unix_timestamp();
+    let missing_since = item
+        .data
+        .request
+        .connector_meta
+        .as_ref()
+        .and_then(|metadata| metadata.get(MISSING_SINCE_KEY)?.as_i64());
+    let Some(missing_since) = missing_since else {
+        let first_miss = serde_json::json!({ MISSING_SINCE_KEY: now });
+        return Ok(keep_waiting_for_payment(item.data, Some(first_miss)));
+    };
     // Without the attempt's age there is no telling, so it keeps waiting.
-    let was_never_created = item
+    let is_covered = item
         .data
         .request
         .attempt_created_at
         .is_some_and(|created_at| {
-            let age = common_utils::date_time::now() - created_at;
-            (CARD_SEARCH_MIN_AGE..=CARD_SEARCH_MAX_AGE).contains(&age)
+            common_utils::date_time::now() - created_at <= CARD_SEARCH_MAX_AGE
         });
-    if !was_never_created {
-        return Ok(keep_waiting_for_payment(item.data));
+    if !is_covered || now - missing_since < CARD_SEARCH_WAIT_SECONDS {
+        return Ok(keep_waiting_for_payment(item.data, None));
     }
 
     let message = "Mercado Pago did not create the payment".to_string();
@@ -2230,13 +2246,14 @@ pub(super) fn sync_card_search(
 /// resurrect an attempt that already failed for other reasons.
 fn keep_waiting_for_payment<F, T>(
     data: RouterData<F, T, PaymentsResponseData>,
+    connector_metadata: Option<serde_json::Value>,
 ) -> RouterData<F, T, PaymentsResponseData> {
     RouterData {
         response: Ok(PaymentsResponseData::TransactionResponse {
             resource_id: ResponseId::NoResponseId,
             redirection_data: Box::new(None),
             mandate_reference: Box::new(None),
-            connector_metadata: None,
+            connector_metadata,
             network_txn_id: None,
             connector_response_reference_id: None,
             incremental_authorization_allowed: None,
