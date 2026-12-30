@@ -476,12 +476,19 @@ impl ConnectorIntegration<PSync, PaymentsSyncData, PaymentsResponseData> for Mer
                 "{base_url}{}",
                 orders::psync_path(&connector_payment_id)
             )),
-            Err(_) if req.payment_method == enums::PaymentMethod::Wallet => Ok(format!(
-                "{}/v1/payments/search?external_reference={}&sort=date_created&criteria=desc",
-                base_url, req.connector_request_reference_id
-            )),
-            // Card-flow attempts always have the id from Authorize; without it there
-            // is nothing safe to sync against (keeps the pre-Checkout-Pro behavior).
+            // A card attempt has no id when Mercado Pago did not answer the charge (5xx,
+            // timeout): the payment may exist or not, and the same search tells.
+            Err(_)
+                if matches!(
+                    req.payment_method,
+                    enums::PaymentMethod::Wallet | enums::PaymentMethod::Card
+                ) =>
+            {
+                Ok(format!(
+                    "{}/v1/payments/search?external_reference={}&sort=date_created&criteria=desc",
+                    base_url, req.connector_request_reference_id
+                ))
+            }
             Err(err) => {
                 Err(err).change_context(errors::ConnectorError::MissingConnectorTransactionID)
             }
@@ -564,11 +571,22 @@ impl ConnectorIntegration<PSync, PaymentsSyncData, PaymentsResponseData> for Mer
             .resolved_payment()
             .and_then(|payment| payment.reported_activity(data.request.currency));
 
-        let mut router_data = RouterData::try_from(ResponseRouterData {
-            response,
-            data: data.clone(),
-            http_code: res.status_code,
-        })?;
+        let mut router_data = match response {
+            mercadopago::MercadopagoPSyncResponse::Search(search)
+                if data.payment_method == enums::PaymentMethod::Card =>
+            {
+                mercadopago::sync_card_search(ResponseRouterData {
+                    response: search,
+                    data: data.clone(),
+                    http_code: res.status_code,
+                })?
+            }
+            response => RouterData::try_from(ResponseRouterData {
+                response,
+                data: data.clone(),
+                http_code: res.status_code,
+            })?,
+        };
         // Checkout Pro keeps its preference data in `connector_metadata`: the receipt of the
         // payment is added on top of it instead of replacing it.
         utils::keep_stored_metadata(&mut router_data, data.request.connector_meta.as_ref());
@@ -3377,6 +3395,142 @@ mod tests {
                 redirection_data, ..
             }) => assert!(redirection_data.is_none()),
             other => panic!("expected a TransactionResponse, got {other:?}"),
+        }
+    }
+
+    /// A sync of an attempt Mercado Pago never gave an id for (it answered 5xx to the charge),
+    /// created `minutes_ago`.
+    fn sync_without_id(
+        payment_method: enums::PaymentMethod,
+        minutes_ago: Option<i64>,
+    ) -> PaymentsSyncRouterData {
+        let request = PaymentsSyncData {
+            connector_transaction_id: ResponseId::NoResponseId,
+            currency: enums::Currency::ARS,
+            amount: MinorUnit::new(mercadopago::test_support::MINOR_AMOUNT),
+            attempt_created_at: minutes_ago
+                .map(|minutes| common_utils::date_time::now() - time::Duration::minutes(minutes)),
+            ..Default::default()
+        };
+        let mut data: PaymentsSyncRouterData =
+            mercadopago::test_support::router_data(request, None, PaymentAddress::default());
+        data.payment_method = payment_method;
+        data
+    }
+
+    fn sync_url(data: &PaymentsSyncRouterData) -> CustomResult<String, errors::ConnectorError> {
+        ConnectorIntegration::<PSync, PaymentsSyncData, PaymentsResponseData>::get_url(
+            Mercadopago::new(),
+            data,
+            &Connectors::default(),
+        )
+    }
+
+    fn sync_search(
+        data: &PaymentsSyncRouterData,
+        results: serde_json::Value,
+    ) -> PaymentsSyncRouterData {
+        ConnectorIntegration::<PSync, PaymentsSyncData, PaymentsResponseData>::handle_response(
+            Mercadopago::new(),
+            data,
+            None,
+            connector_response(200, json!({ "results": results, "paging": { "total": 1 } })),
+        )
+        .expect("the search is handled")
+    }
+
+    fn assert_keeps_waiting(synced: &PaymentsSyncRouterData) {
+        assert_eq!(synced.status, enums::AttemptStatus::Pending);
+        assert!(matches!(
+            synced.response,
+            Ok(PaymentsResponseData::TransactionResponse {
+                resource_id: ResponseId::NoResponseId,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn card_sync_without_an_id_searches_by_our_reference() {
+        let data = sync_without_id(enums::PaymentMethod::Card, Some(5));
+        let url = sync_url(&data).expect("the card is searched");
+        assert!(
+            url.ends_with(&format!(
+                "/v1/payments/search?external_reference={}&sort=date_created&criteria=desc",
+                data.connector_request_reference_id
+            )),
+            "{url}"
+        );
+        // Checkout Pro already did, with the same search.
+        let wallet = sync_without_id(enums::PaymentMethod::Wallet, Some(5));
+        assert_eq!(sync_url(&wallet).expect("the wallet is searched"), url);
+    }
+
+    #[test]
+    fn sync_without_an_id_is_refused_for_other_payment_methods() {
+        let data = sync_without_id(enums::PaymentMethod::BankTransfer, Some(5));
+        assert!(matches!(
+            sync_url(&data)
+                .expect_err("nothing to sync")
+                .current_context(),
+            errors::ConnectorError::MissingConnectorTransactionID
+        ));
+    }
+
+    #[test]
+    fn card_found_by_our_reference_takes_its_real_status_and_id() {
+        let data = sync_without_id(enums::PaymentMethod::Card, Some(120));
+        let charged = sync_search(
+            &data,
+            json!([{ "id": 1, "status": "approved", "status_detail": "accredited" }]),
+        );
+        assert_eq!(charged.status, enums::AttemptStatus::Charged);
+        assert_eq!(stored_transaction(&charged).0, "1");
+
+        let rejected = sync_search(
+            &data,
+            json!([{ "id": 2, "status": "rejected", "status_detail": "cc_rejected_high_risk" }]),
+        );
+        assert_eq!(rejected.status, enums::AttemptStatus::Failure);
+        assert_eq!(failure(&rejected).code, "cc_rejected_high_risk");
+        assert_eq!(
+            failure(&rejected).connector_transaction_id.as_deref(),
+            Some("2")
+        );
+
+        let cancelled = sync_search(
+            &data,
+            json!([{ "id": 3, "status": "cancelled", "status_detail": "expired" }]),
+        );
+        assert_eq!(cancelled.status, enums::AttemptStatus::Voided);
+    }
+
+    #[test]
+    fn card_missing_from_mercado_pago_fails_only_when_the_search_can_tell() {
+        const DAY: i64 = 60 * 24;
+        // Too recent, of unknown age, or older than what the search covers.
+        for minutes_ago in [Some(0), Some(59), None, Some(61 * DAY)] {
+            let data = sync_without_id(enums::PaymentMethod::Card, minutes_ago);
+            assert_keeps_waiting(&sync_search(&data, json!([])));
+        }
+
+        for minutes_ago in [61, 59 * DAY] {
+            let data = sync_without_id(enums::PaymentMethod::Card, Some(minutes_ago));
+            let synced = sync_search(&data, json!([]));
+            assert_eq!(synced.status, enums::AttemptStatus::Failure);
+            let error = failure(&synced);
+            assert_eq!(error.code, "processing_error");
+            assert_eq!(error.attempt_status, Some(enums::AttemptStatus::Failure));
+            assert_eq!(error.connector_transaction_id, None);
+        }
+    }
+
+    #[test]
+    fn checkout_pro_without_a_payment_keeps_waiting_whatever_its_age() {
+        let data = sync_without_id(enums::PaymentMethod::Wallet, Some(60 * 48));
+        assert_keeps_waiting(&sync_search(&data, json!([])));
+        for status in ["rejected", "cancelled"] {
+            assert_keeps_waiting(&sync_search(&data, json!([{ "id": 1, "status": status }])));
         }
     }
 

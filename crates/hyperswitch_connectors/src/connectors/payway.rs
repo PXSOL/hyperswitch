@@ -1147,6 +1147,7 @@ mod payment_sync_tests {
                 connector_mandate_id: None,
                 enable_partial_authorization: None,
                 is_overcapture_enabled: None,
+                attempt_created_at: None,
             },
             response: Err(ErrorResponse::default()),
             connector_request_reference_id: "pay_1_1".to_string(),

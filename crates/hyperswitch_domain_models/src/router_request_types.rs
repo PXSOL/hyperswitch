@@ -1114,6 +1114,9 @@ pub struct PaymentsSyncData {
     /// Whether overcapture was applied for this payment by the connector. Used to avoid treating
     /// a legitimate overcapture as an integrity mismatch on sync.
     pub is_overcapture_enabled: Option<common_types::primitive_wrappers::OvercaptureEnabledBool>,
+    /// When the attempt being synced was created. Lets a connector tell a payment it does not
+    /// list yet from one that was never created.
+    pub attempt_created_at: Option<time::PrimitiveDateTime>,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]

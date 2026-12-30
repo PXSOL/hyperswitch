@@ -14,14 +14,14 @@ use hyperswitch_domain_models::{
         RouterData,
     },
     router_flow_types::{
-        payments::{Authorize, PaymentMethodToken},
+        payments::{Authorize, PSync, PaymentMethodToken},
         refunds::{Execute, RSync},
     },
-    router_request_types::{PaymentsAuthorizeData, ResponseId},
+    router_request_types::{PaymentsAuthorizeData, PaymentsSyncData, ResponseId},
     router_response_types::{PaymentsResponseData, RedirectForm, RefundsResponseData},
     types::{
-        PaymentsAuthorizeRouterData, PaymentsCaptureRouterData, RefundsRouterData,
-        TokenizationRouterData,
+        PaymentsAuthorizeRouterData, PaymentsCaptureRouterData, PaymentsSyncRouterData,
+        RefundsRouterData, TokenizationRouterData,
     },
 };
 use hyperswitch_interfaces::errors;
@@ -2105,7 +2105,7 @@ impl MercadopagoPSyncResponse {
     /// itself. Used to build the reported-activity carrier; a rejected or
     /// cancelled search result naturally reports nothing (a payment that was
     /// never captured has no refunds or chargeback), so no special-casing is
-    /// needed to match `keep_waiting_for_buyer` below.
+    /// needed to match `keep_waiting_for_payment` below.
     pub(crate) fn resolved_payment(&self) -> Option<&MercadopagoPaymentsResponse> {
         match self {
             Self::Payment(payment) => Some(payment.as_ref()),
@@ -2146,7 +2146,7 @@ impl<F, T> TryFrom<ResponseRouterData<F, MercadopagoPSyncResponse, T, PaymentsRe
                                 | MercadopagoPaymentStatus::Cancelled
                         ) =>
                     {
-                        Ok(keep_waiting_for_buyer(item.data))
+                        Ok(keep_waiting_for_payment(item.data))
                     }
                     Some(payment) => Self::try_from(ResponseRouterData {
                         response: payment,
@@ -2154,17 +2154,81 @@ impl<F, T> TryFrom<ResponseRouterData<F, MercadopagoPSyncResponse, T, PaymentsRe
                         http_code: item.http_code,
                     }),
                     // Empty search = the buyer hasn't paid yet.
-                    None => Ok(keep_waiting_for_buyer(item.data)),
+                    None => Ok(keep_waiting_for_payment(item.data)),
                 }
             }
         }
     }
 }
 
-/// Sync outcome for a Checkout Pro attempt whose payment is not (yet) usable:
-/// preserves the current attempt status — asserting a fixed status here could
+/// Age from which a card charge missing from the search is considered never created. Mercado
+/// Pago documents no delay for a payment to be listed; measured on 2026-12-30, an approved and a
+/// rejected one were listed in under 5 seconds. Sandbox accounts (`TEST-` tokens) listed none, so
+/// there an unanswered charge ends as failed even if it was created.
+const CARD_SEARCH_MIN_AGE: time::Duration = time::Duration::hours(1);
+
+/// Age up to which a missing payment proves anything: the search covers the last 3 months by
+/// default, so an older charge may exist and not be listed.
+const CARD_SEARCH_MAX_AGE: time::Duration = time::Duration::days(60);
+
+/// Sync outcome for a card attempt without a transaction id, searched by our
+/// `external_reference`. Unlike Checkout Pro, a card attempt is a single charge nobody can pay
+/// again: a payment found is final whatever its status, and one that never shows up was never
+/// created.
+pub(super) fn sync_card_search(
+    item: ResponseRouterData<
+        PSync,
+        MercadopagoSearchResponse,
+        PaymentsSyncData,
+        PaymentsResponseData,
+    >,
+) -> Result<PaymentsSyncRouterData, error_stack::Report<errors::ConnectorError>> {
+    if let Some(payment) = item.response.results.into_iter().next() {
+        return RouterData::try_from(ResponseRouterData {
+            response: payment,
+            data: item.data,
+            http_code: item.http_code,
+        });
+    }
+
+    // Without the attempt's age there is no telling, so it keeps waiting.
+    let was_never_created = item
+        .data
+        .request
+        .attempt_created_at
+        .is_some_and(|created_at| {
+            let age = common_utils::date_time::now() - created_at;
+            (CARD_SEARCH_MIN_AGE..=CARD_SEARCH_MAX_AGE).contains(&age)
+        });
+    if !was_never_created {
+        return Ok(keep_waiting_for_payment(item.data));
+    }
+
+    let message = "Mercado Pago did not create the payment".to_string();
+    Ok(RouterData {
+        status: enums::AttemptStatus::Failure,
+        response: Err(ErrorResponse {
+            code: "processing_error".to_string(),
+            message: message.clone(),
+            reason: Some(message),
+            status_code: item.http_code,
+            attempt_status: Some(enums::AttemptStatus::Failure),
+            connector_transaction_id: None,
+            connector_metadata: None,
+            network_advice_code: None,
+            network_decline_code: None,
+            network_error_message: None,
+            connector_response_reference_id: None,
+        }),
+        ..item.data
+    })
+}
+
+/// Sync outcome for an attempt whose payment is not (yet) usable: a Checkout Pro
+/// one the buyer has not paid, or a card one Mercado Pago does not list yet.
+/// Preserves the current attempt status — asserting a fixed status here could
 /// resurrect an attempt that already failed for other reasons.
-fn keep_waiting_for_buyer<F, T>(
+fn keep_waiting_for_payment<F, T>(
     data: RouterData<F, T, PaymentsResponseData>,
 ) -> RouterData<F, T, PaymentsResponseData> {
     RouterData {

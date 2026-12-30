@@ -1676,6 +1676,7 @@ mod tests {
             connector_mandate_id: None,
             enable_partial_authorization: None,
             is_overcapture_enabled: None,
+            attempt_created_at: None,
         }
     }
 

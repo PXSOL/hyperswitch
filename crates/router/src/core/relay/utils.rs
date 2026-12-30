@@ -691,6 +691,7 @@ pub async fn construct_relay_payments_retrieve_router_data(
             connector_mandate_id: None,
             enable_partial_authorization: None,
             is_overcapture_enabled: None,
+            attempt_created_at: None,
         },
 
         response: Err(ErrorResponse::default()),
