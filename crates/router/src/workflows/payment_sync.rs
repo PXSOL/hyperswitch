@@ -136,18 +136,28 @@ impl ProcessTrackerWorkflow<SessionState> for PaymentsSyncWorkflow {
                     .clone()
                     .ok_or(sch_errors::ProcessTrackerError::MissingRequiredField)?;
 
+                let is_failed_by_sync = is_failed_by_sync(
+                    &connector,
+                    payment_data.payment_attempt.payment_method,
+                    payment_data
+                        .payment_attempt
+                        .connector_transaction_id
+                        .is_some(),
+                );
                 let is_last_retry = retry_sync_task(
                     db,
                     state.superposition_service.as_ref(),
                     connector,
                     payment_data.payment_attempt.merchant_id.clone(),
                     process,
+                    is_failed_by_sync,
                 )
                 .await?;
 
                 // If the payment status is still processing and there is no connector transaction_id
                 // then change the payment status to failed if all retries exceeded
                 if is_last_retry
+                    && !is_failed_by_sync
                     && payment_data.payment_attempt.status == enums::AttemptStatus::Pending
                     && payment_data
                         .payment_attempt
@@ -249,6 +259,38 @@ impl ProcessTrackerWorkflow<SessionState> for PaymentsSyncWorkflow {
     }
 }
 
+/// Delay, in seconds, between the syncs that follow the configured schedule for a payment that
+/// [`is_failed_by_sync`].
+#[cfg(feature = "v1")]
+const EXTRA_SYNC_DELAY: i32 = 60 * 60;
+
+/// Retries after which a payment that [`is_failed_by_sync`] is left as it is, pending: about a
+/// day with the default schedule.
+#[cfg(feature = "v1")]
+const EXTRA_SYNC_MAX_RETRY_COUNT: i32 = 30;
+
+/// Whether the connector's own sync decides that a payment without a transaction id was never
+/// created, and fails it.
+///
+/// A Mercado Pago card payment that got no answer is searched by our reference. Running out of
+/// retries does not prove that it does not exist: the card may have been charged while the
+/// search was down.
+#[cfg(feature = "v1")]
+fn is_failed_by_sync(
+    connector: &str,
+    payment_method: Option<enums::PaymentMethod>,
+    has_connector_transaction_id: bool,
+) -> bool {
+    !has_connector_transaction_id
+        && payment_method == Some(enums::PaymentMethod::Card)
+        && connector == common_enums::connector_enums::Connector::Mercadopago.to_string()
+}
+
+#[cfg(feature = "v1")]
+fn get_extra_sync_delay(retry_count: i32) -> Option<i32> {
+    (retry_count <= EXTRA_SYNC_MAX_RETRY_COUNT).then_some(EXTRA_SYNC_DELAY)
+}
+
 /// Get the next schedule time
 ///
 /// The schedule time can be configured in configs by this key `pt_mapping_trustpay`
@@ -285,13 +327,17 @@ pub async fn get_sync_process_schedule_time(
 
 /// Schedule the task for retry
 ///
+/// With `needs_extra_syncs`, the task goes on once an hour after the configured schedule ends.
+///
 /// Returns bool which indicates whether this was the last retry or not
+#[cfg(feature = "v1")]
 pub async fn retry_sync_task(
     db: &dyn StorageInterface,
     superposition_client: &external_services::superposition::SuperpositionClient,
     connector: String,
     merchant_id: common_utils::id_type::MerchantId,
     pt: storage::ProcessTracker,
+    needs_extra_syncs: bool,
 ) -> Result<bool, sch_errors::ProcessTrackerError> {
     let connector_enum = connector
         .parse::<common_enums::connector_enums::Connector>()
@@ -301,7 +347,12 @@ pub async fn retry_sync_task(
         .with_connector(connector_enum);
     let schedule_time =
         get_sync_process_schedule_time(db, superposition_client, &dimensions, pt.retry_count + 1)
-            .await?;
+            .await?
+            .or_else(|| {
+                needs_extra_syncs
+                    .then(|| get_extra_sync_delay(pt.retry_count + 1))
+                    .and_then(scheduler_utils::get_time_from_delta)
+            });
 
     match schedule_time {
         Some(s_time) => {
@@ -378,6 +429,30 @@ mod tests {
     use scheduler::consumer::types::process_data;
 
     use super::*;
+
+    #[cfg(feature = "v1")]
+    #[test]
+    fn only_a_mercadopago_card_without_an_id_is_failed_by_its_sync() {
+        let card = Some(enums::PaymentMethod::Card);
+        assert!(is_failed_by_sync("mercadopago", card, false));
+
+        assert!(!is_failed_by_sync("mercadopago", card, true));
+        assert!(!is_failed_by_sync(
+            "mercadopago",
+            Some(enums::PaymentMethod::Wallet),
+            false
+        ));
+        assert!(!is_failed_by_sync("mercadopago", None, false));
+        assert!(!is_failed_by_sync("fiserv", card, false));
+    }
+
+    #[cfg(feature = "v1")]
+    #[test]
+    fn extra_syncs_run_hourly_and_end() {
+        assert_eq!(get_extra_sync_delay(6), Some(3600));
+        assert_eq!(get_extra_sync_delay(30), Some(3600));
+        assert_eq!(get_extra_sync_delay(31), None);
+    }
 
     #[test]
     fn test_get_default_schedule_time() {
