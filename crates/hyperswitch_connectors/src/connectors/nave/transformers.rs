@@ -348,19 +348,18 @@ impl NaveCharge {
     pub fn is_point(self) -> bool {
         self == Self::PaymentRequest(NaveRequestKind::Point)
     }
-}
 
-impl TryFrom<&PaymentsAuthorizeRouterData> for NaveCharge {
-    type Error = error_stack::Report<errors::ConnectorError>;
-
-    fn try_from(item: &PaymentsAuthorizeRouterData) -> Result<Self, Self::Error> {
-        match &item.request.payment_method_data {
+    fn new(
+        payment_method_data: &PaymentMethodData,
+        connector_meta_data: &Option<common_utils::pii::SecretSerdeValue>,
+    ) -> CustomResult<Self, errors::ConnectorError> {
+        match payment_method_data {
             PaymentMethodData::Card(_) => Ok(Self::Card),
             PaymentMethodData::Wallet(WalletData::NaveCheckout {}) => {
                 Ok(Self::PaymentRequest(NaveRequestKind::Checkout))
             }
             PaymentMethodData::Wallet(WalletData::NaveQr {}) => {
-                let account = NaveAccountConfig::try_from(&item.connector_meta_data)?;
+                let account = NaveAccountConfig::try_from(connector_meta_data)?;
                 Ok(Self::PaymentRequest(if account.qr_pos_id.is_some() {
                     NaveRequestKind::StaticQr
                 } else {
@@ -376,6 +375,30 @@ impl TryFrom<&PaymentsAuthorizeRouterData> for NaveCharge {
             .into()),
         }
     }
+}
+
+impl TryFrom<&PaymentsAuthorizeRouterData> for NaveCharge {
+    type Error = error_stack::Report<errors::ConnectorError>;
+
+    fn try_from(item: &PaymentsAuthorizeRouterData) -> Result<Self, Self::Error> {
+        Self::new(&item.request.payment_method_data, &item.connector_meta_data)
+    }
+}
+
+/// Whether only Nave's answer to the creation lets the customer pay this charge: the checkout
+/// page and the QR issued for a payment are known from that answer alone, so without it nobody
+/// can pay. It is not so for a card, which may have been charged, nor for a printed QR or a
+/// terminal, which may be showing the amount already.
+pub fn is_payable_only_with_the_answer(
+    payment_method_data: &PaymentMethodData,
+    connector_meta_data: &Option<common_utils::pii::SecretSerdeValue>,
+) -> bool {
+    matches!(
+        NaveCharge::new(payment_method_data, connector_meta_data),
+        Ok(NaveCharge::PaymentRequest(
+            NaveRequestKind::Checkout | NaveRequestKind::DynamicQr
+        ))
+    )
 }
 
 // ============================================================================
@@ -2987,6 +3010,47 @@ mod tests {
             body(2_050, "20.50"),
             json!({ "amount": { "currency": "ARS", "value": "20.50" } })
         );
+    }
+
+    #[test]
+    fn only_a_checkout_and_a_dynamic_qr_need_the_answer_to_be_paid() {
+        let online_store = json!({ "pos_id": POS_ID });
+        let printed_qr = json!({ "pos_id": POS_ID, "qr_pos_id": QR_POS_ID });
+        let needs_the_answer = |payment_method_data: PaymentMethodData, account: &Value| {
+            is_payable_only_with_the_answer(
+                &payment_method_data,
+                &Some(Secret::new(account.clone())),
+            )
+        };
+        let wallet = PaymentMethodData::Wallet;
+
+        assert!(needs_the_answer(
+            wallet(WalletData::NaveCheckout {}),
+            &online_store
+        ));
+        // The checkout is the hosted page even when the merchant has a printed QR.
+        assert!(needs_the_answer(
+            wallet(WalletData::NaveCheckout {}),
+            &printed_qr
+        ));
+        assert!(needs_the_answer(
+            wallet(WalletData::NaveQr {}),
+            &online_store
+        ));
+
+        // The customer may be paying these without our help.
+        assert!(!needs_the_answer(
+            wallet(WalletData::NaveQr {}),
+            &printed_qr
+        ));
+        assert!(!needs_the_answer(
+            wallet(WalletData::NavePoint {}),
+            &online_store
+        ));
+        assert!(!needs_the_answer(
+            PaymentMethodData::Card(card()),
+            &online_store
+        ));
     }
 
     #[test]

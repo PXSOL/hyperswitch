@@ -3473,6 +3473,13 @@ async fn payment_response_update_tracker<F: Clone, T: types::Capturable>(
                                 }
                             } else if sub_flow == "CancelPostCapture" || keep_waiting {
                                 router_data.status
+                            } else if unanswered_charge_cannot_be_paid(
+                                &sub_flow,
+                                &router_data.connector,
+                                payment_data.payment_method_data.as_ref(),
+                                &router_data.connector_meta_data,
+                            ) {
+                                enums::AttemptStatus::Failure
                             } else {
                                 match err.status_code {
                                     500..=511 => enums::AttemptStatus::Pending,
@@ -4347,6 +4354,28 @@ fn refused_void_keeps_waiting(
                 connector_transaction_id,
                 connector_metadata,
             ))
+}
+
+/// Whether a charge the connector did not answer properly (a 5xx, or no answer in time) cannot
+/// be paid by anyone, so it fails right away and the customer can retry, instead of staying
+/// pending with nothing to pay.
+///
+/// It applies to a Nave checkout and to a Nave QR issued for the payment: the page and the QR
+/// are only known from the answer that never came. Every other charge stays pending, because the
+/// connector may have taken it.
+#[cfg(feature = "v1")]
+fn unanswered_charge_cannot_be_paid(
+    sub_flow: &str,
+    connector: &str,
+    payment_method_data: Option<&domain::PaymentMethodData>,
+    connector_meta_data: &Option<common_utils::pii::SecretSerdeValue>,
+) -> bool {
+    use hyperswitch_connectors::connectors::nave::transformers::is_payable_only_with_the_answer;
+
+    sub_flow == "Authorize"
+        && connector == common_enums::connector_enums::Connector::Nave.to_string()
+        && payment_method_data
+            .is_some_and(|data| is_payable_only_with_the_answer(data, connector_meta_data))
 }
 
 /// Builds the post capture void outcome for a connector error. A 5xx does not tell whether the
@@ -6500,6 +6529,61 @@ mod refused_void_tests {
             None,
             Some(MERCADOPAGO_ORDER_ID),
             None,
+        ));
+    }
+}
+
+#[cfg(all(test, feature = "v1"))]
+mod unanswered_charge_tests {
+    use common_utils::pii::SecretSerdeValue;
+    use hyperswitch_domain_models::payment_method_data::WalletData;
+
+    use super::{domain::PaymentMethodData, unanswered_charge_cannot_be_paid};
+
+    fn online_store() -> Option<SecretSerdeValue> {
+        Some(SecretSerdeValue::new(
+            serde_json::json!({ "pos_id": "f71ba756-0000-4000-8000-000000000000" }),
+        ))
+    }
+
+    fn cannot_be_paid(sub_flow: &str, connector: &str, wallet: WalletData) -> bool {
+        unanswered_charge_cannot_be_paid(
+            sub_flow,
+            connector,
+            Some(&PaymentMethodData::Wallet(wallet)),
+            &online_store(),
+        )
+    }
+
+    #[test]
+    fn a_nave_checkout_or_dynamic_qr_fails_right_away() {
+        assert!(cannot_be_paid(
+            "Authorize",
+            "nave",
+            WalletData::NaveCheckout {}
+        ));
+        assert!(cannot_be_paid("Authorize", "nave", WalletData::NaveQr {}));
+    }
+
+    #[test]
+    fn a_charge_the_connector_may_have_taken_stays_pending() {
+        assert!(!cannot_be_paid(
+            "Authorize",
+            "nave",
+            WalletData::NavePoint {}
+        ));
+        // Another connector, another flow, or nothing known about the payment method.
+        assert!(!cannot_be_paid(
+            "Authorize",
+            "mercadopago",
+            WalletData::NaveCheckout {}
+        ));
+        assert!(!cannot_be_paid("Void", "nave", WalletData::NaveCheckout {}));
+        assert!(!unanswered_charge_cannot_be_paid(
+            "Authorize",
+            "nave",
+            None,
+            &online_store()
         ));
     }
 }
